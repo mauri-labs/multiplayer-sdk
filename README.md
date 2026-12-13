@@ -14,7 +14,7 @@ admission policy and release schedule. No renderer or account provider is requir
 | sdk/typescript | TypeScript rule authoring tools |
 
 Use the Git revision for Cargo packages and the same commit archive for JavaScript.
-Browser imports are @dickgames/multiplayer-sdk/match and /local.
+Browser imports are @mauri-labs/multiplayer-sdk/match and /local.
 See the [wire contract](docs/wire.md). Native applications can use arena-wire
 with their own socket. World-specific messages remain application contracts.
 
@@ -46,7 +46,7 @@ disconnects after replacement. The host chooses the grace period and validates
 the seat before attaching a new generation.
 
 Browser clients can import socketSession and peerRoster from
-@dickgames/multiplayer-sdk/session. Attach a socket on each attempt, call ready
+@mauri-labs/multiplayer-sdk/session. Attach a socket on each attempt, call ready
 after admission, and stop on terminal rejection. See sdk/browser/session.test.js
 for reconnect and interpolation examples.
 

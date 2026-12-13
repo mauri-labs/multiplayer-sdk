@@ -55,7 +55,7 @@ impl Write for LimitedBytes {
     }
 }
 
-impl dickgames::match_rules::level::Host for Host {
+impl mauri::match_rules::level::Host for Host {
     fn read(&mut self, pointer: String) -> Result<Option<Vec<u8>>, String> {
         if pointer.len() > 256 || !pointer.starts_with('/') || self.read_budget < 64 {
             return Err("map query exceeds budget or pointer is invalid".into());
