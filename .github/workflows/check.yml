@@ -12,3 +12,4 @@ jobs:
             cargo test --locked --manifest-path "$package/Cargo.toml"
           done
           node --check sdk/browser/match-v1.js
+          cargo check --locked --manifest-path clients/rust/Cargo.toml --all-features --all-targets

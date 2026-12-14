@@ -1,0 +1,16 @@
+[package]
+name = "multiplayer-client"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[features]
+arena-protobuf = ["dep:arena-wire"]
+
+[dependencies]
+serde_json = "1"
+arena-wire = { path = "../../sdk/wire", optional = true }
+
+[dev-dependencies]
+engine-core = { git = "https://github.com/mauri-labs/engine.git", rev = "b67a0dc04ec680a3e9119a28e91f526f0f99ef14", default-features = false }

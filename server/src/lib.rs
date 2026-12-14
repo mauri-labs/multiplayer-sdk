@@ -24,3 +24,7 @@ pub mod checkpoints;
 pub mod read_batch;
 pub mod catalog;
 pub mod objects;
+
+pub mod bodies;
+pub mod pressure;
+pub mod outbox;

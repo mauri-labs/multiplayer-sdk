@@ -337,3 +337,9 @@ Call `retain_if` only after authorizing the row again. Its predicate must
 verify every non-ID field against current recipient state. Push a fresh row
 when it returns false. Encode once, then commit after a successful write or
 discard before retrying a withheld frame. Delegated encoding requests full rows.
+
+## Portable sessions and simulation
+
+Use [clients/rust](clients/rust) for a Rust seat. The optional arena-protobuf
+feature enables the binary wire codec. Only the example uses a rendering
+engine as a development dependency. See [simulation and backpressure](docs/simulation.md).

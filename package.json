@@ -9,7 +9,11 @@
     "./local": "./sdk/browser/local.js",
     "./session": "./sdk/browser/session.js",
     "./events": "./sdk/browser/events.js",
-    "./motion": "./sdk/browser/motion.js"
+    "./motion": "./sdk/browser/motion.js",
+    "./body-clock": "./sdk/browser/body-clock.js",
+    "./bodies": "./sdk/browser/bodies.js",
+    "./interaction": "./sdk/browser/interaction.js",
+    "./link-metrics": "./sdk/browser/link-metrics.js"
   },
   "files": [
     "sdk/browser",
