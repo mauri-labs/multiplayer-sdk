@@ -70,3 +70,7 @@ cargo test --locked --all-features --all-targets --manifest-path server/Cargo.to
 cargo test --locked --all-features --all-targets --manifest-path clients/rust/Cargo.toml
 swiftc -typecheck native/Motion.swift native/Session.swift
 ```
+
+`server::history::History` bounds undo snapshots to 64 entries. Store the history with its authoritative object and apply an undo under the same revision check. Keep previous values out of peer frames.
+
+`transfers::Registry` tracks one space per item, grants, held state and retry receipts. Authenticate the owner and authorise both endpoints outside the registry. Persist its snapshot atomically before acknowledging a transfer. Use unique request IDs, retire receipts only after retries have expired, and restore with the original limits. Multiple processes need a single writer or conditional storage.
