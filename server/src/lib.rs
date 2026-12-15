@@ -33,3 +33,6 @@ pub mod transfers;
 
 #[cfg(feature="transport")]
 pub mod transport;
+
+#[cfg(feature="transport")]
+pub mod match_stream;

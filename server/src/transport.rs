@@ -154,6 +154,47 @@ pub async fn listen(
     + Sync
     + 'static,
 ) -> Result<()> {
+    accept_sessions(
+        bind,
+        cert,
+        key,
+        move |url, origin| (url == path && allowed(origin)).then_some(()),
+        move |(), c, tx, rx| {
+            let framed = LengthDelimitedCodec::builder()
+                .max_frame_length(4096)
+                .new_read(rx);
+            let task = serve(
+                Writer::Quic(c.clone(), tx),
+                Reader {
+                    source: Source::Quic(c, framed),
+                    order: Order::default(),
+                },
+            );
+            async move {
+                let _ = task.await;
+            }
+        },
+    )
+    .await
+}
+
+/// Validate the target before accepting a session. Bound pending handshakes,
+/// including clients that connect but never open their first stream.
+pub(crate) async fn accept_sessions<T, F>(
+    bind: &str,
+    cert: &str,
+    key: &str,
+    route: impl Fn(&str, &str) -> Option<T> + Send + Sync + Clone + 'static,
+    serve: impl Fn(T, Connection, wtransport::SendStream, wtransport::RecvStream) -> F
+    + Clone
+    + Send
+    + Sync
+    + 'static,
+) -> Result<()>
+where
+    T: Send + 'static,
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
     let identity = Identity::load_pemfiles(cert, key).await?;
     let config = ServerConfig::builder()
         .with_bind_address(bind.parse()?)
@@ -161,34 +202,34 @@ pub async fn listen(
         .build();
     let endpoint = Endpoint::server(config)?;
     tokio::spawn(async move {
+        let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(256));
         loop {
+            let Ok(slot) = permits.clone().acquire_owned().await else {
+                break;
+            };
             let incoming = endpoint.accept().await;
-            let serve = serve.clone();
+            let (route, serve) = (route.clone(), serve.clone());
             tokio::spawn(async move {
                 let start = async {
                     let request = incoming.await.ok()?;
-                    if request.path() != path || !request.origin().is_some_and(allowed) {
+                    let Some(target) = request
+                        .origin()
+                        .and_then(|origin| route(request.path(), origin))
+                    else {
                         request.forbidden().await;
                         return None;
-                    }
+                    };
                     let c = request.accept().await.ok()?;
                     let (tx, rx) = c.accept_bi().await.ok()?;
-                    let framed = LengthDelimitedCodec::builder()
-                        .max_frame_length(4096)
-                        .new_read(rx);
-                    Some((
-                        Writer::Quic(c.clone(), tx),
-                        Reader {
-                            source: Source::Quic(c, framed),
-                            order: Order::default(),
-                        },
-                    ))
+                    Some((target, c, tx, rx))
                 };
-                if let Ok(Some((tx, rx))) =
+                let Ok(Some((target, c, tx, rx))) =
                     tokio::time::timeout(Duration::from_secs(6), start).await
-                {
-                    let _ = serve(tx, rx).await;
-                }
+                else {
+                    return;
+                };
+                drop(slot);
+                serve(target, c, tx, rx).await;
             });
         }
     });

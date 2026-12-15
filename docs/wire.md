@@ -59,3 +59,24 @@ Each field declaration contains a positive Protobuf number and a type. Use uint3
 Include every possible input, result and projected field, including public spectator variants. Undeclared fields fail encoding. Publication checks schema structure and initial projections. Exercise later phases in game tests. Schema limits are 32 KiB, 64 messages and 24 nested value levels. No uploaded code runs in the transport.
 
 JS returns bigint outside the safe Number integer range. Supply bigint for large integer inputs. Use strings for large IDs shared with ordinary JSON clients. The [protoc fixture](../sdk/wire/state.hex) covers integer boundaries, explicit null, false, packed scores and a round baseline in Rust and JS. The PostgreSQL test combines binary and JSON players with a binary observer.
+
+## Direct WebTransport for ordered matches
+
+A trusted host can supply `wtUrl` (an exact HTTPS URL ending in `/wt/{matchId}`)
+alongside `wsUrl`. For loopback development only, `wtPin` carries the base64
+SHA-256 certificate digest. Only the host controls these fields. Never use a
+query parameter or an invitation to select the ticket destination.
+
+The client opens one bidirectional HTTP/3 stream and offers one byte, 2 for
+Protobuf with JSON fallback or 1 for JSON. The server replies with the selected
+byte before authentication. The 1800 ms deadline covers stream and codec
+negotiation. Failure before authentication selects WS and suppresses new QUIC
+probes for 60 seconds. On a broken established stream, refresh the admission
+context where supported and replay only unacknowledged inputs.
+
+Each message has a big-endian u32 length and the unchanged Protobuf or UTF-8
+JSON payload. Client inputs are limited to 16 KiB and server payloads to 8 MiB.
+Zero is a heartbeat echoed by the client. A server control word 0x80000000
+plus a 16-bit close code ends the session. Match commands, delta chains and
+final results all need ordered delivery. Independent replaceable snapshots
+and input datagrams use the separate real-time session adapter.
