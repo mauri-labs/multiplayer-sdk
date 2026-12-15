@@ -38,7 +38,7 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 [[package]]
 name = "engine-core"
 version = "0.1.0"
-source = "git+https://github.com/mauri-labs/engine.git?rev=00e6b35c69fd2f1889e204dd09f80cc72e2b8915#00e6b35c69fd2f1889e204dd09f80cc72e2b8915"
+source = "git+https://github.com/mauri-labs/engine.git?rev=41b520d964b84b32294dbdefb31aafc327d5a264#41b520d964b84b32294dbdefb31aafc327d5a264"
 dependencies = [
  "engine-foundation",
  "engine-navigation",
@@ -55,7 +55,7 @@ dependencies = [
 [[package]]
 name = "engine-foundation"
 version = "0.1.0"
-source = "git+https://github.com/mauri-labs/engine.git?rev=00e6b35c69fd2f1889e204dd09f80cc72e2b8915#00e6b35c69fd2f1889e204dd09f80cc72e2b8915"
+source = "git+https://github.com/mauri-labs/engine.git?rev=41b520d964b84b32294dbdefb31aafc327d5a264#41b520d964b84b32294dbdefb31aafc327d5a264"
 dependencies = [
  "serde",
 ]
@@ -63,7 +63,7 @@ dependencies = [
 [[package]]
 name = "engine-navigation"
 version = "0.1.0"
-source = "git+https://github.com/mauri-labs/engine.git?rev=00e6b35c69fd2f1889e204dd09f80cc72e2b8915#00e6b35c69fd2f1889e204dd09f80cc72e2b8915"
+source = "git+https://github.com/mauri-labs/engine.git?rev=41b520d964b84b32294dbdefb31aafc327d5a264#41b520d964b84b32294dbdefb31aafc327d5a264"
 dependencies = [
  "engine-foundation",
  "glam",
@@ -73,7 +73,7 @@ dependencies = [
 [[package]]
 name = "engine-persistence"
 version = "0.1.0"
-source = "git+https://github.com/mauri-labs/engine.git?rev=00e6b35c69fd2f1889e204dd09f80cc72e2b8915#00e6b35c69fd2f1889e204dd09f80cc72e2b8915"
+source = "git+https://github.com/mauri-labs/engine.git?rev=41b520d964b84b32294dbdefb31aafc327d5a264#41b520d964b84b32294dbdefb31aafc327d5a264"
 dependencies = [
  "serde",
  "serde_json",
@@ -82,7 +82,7 @@ dependencies = [
 [[package]]
 name = "engine-physics"
 version = "0.1.0"
-source = "git+https://github.com/mauri-labs/engine.git?rev=00e6b35c69fd2f1889e204dd09f80cc72e2b8915#00e6b35c69fd2f1889e204dd09f80cc72e2b8915"
+source = "git+https://github.com/mauri-labs/engine.git?rev=41b520d964b84b32294dbdefb31aafc327d5a264#41b520d964b84b32294dbdefb31aafc327d5a264"
 dependencies = [
  "engine-foundation",
  "engine-time",
@@ -93,7 +93,7 @@ dependencies = [
 [[package]]
 name = "engine-time"
 version = "0.1.0"
-source = "git+https://github.com/mauri-labs/engine.git?rev=00e6b35c69fd2f1889e204dd09f80cc72e2b8915#00e6b35c69fd2f1889e204dd09f80cc72e2b8915"
+source = "git+https://github.com/mauri-labs/engine.git?rev=41b520d964b84b32294dbdefb31aafc327d5a264#41b520d964b84b32294dbdefb31aafc327d5a264"
 
 [[package]]
 name = "glam"
