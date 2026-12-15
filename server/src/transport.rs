@@ -1,0 +1,209 @@
+//! One reliable bidirectional stream plus replaceable input datagrams.
+//! A reliable frame advances the barrier. Datagrams cannot jump across it.
+use anyhow::{Result, ensure};
+use axum::extract::ws::{CloseFrame, Message, WebSocket};
+use futures_util::{
+    SinkExt, StreamExt,
+    stream::{SplitSink, SplitStream},
+};
+use serde_json::Value;
+use std::time::Duration;
+use tokio::io::AsyncWriteExt;
+use tokio_util::codec::{FramedRead, LengthDelimitedCodec};
+use wtransport::{Connection, Endpoint, Identity, ServerConfig};
+
+pub enum Writer {
+    Ws(SplitSink<WebSocket, Message>),
+    Quic(Connection, wtransport::SendStream),
+}
+enum Source {
+    Ws(SplitStream<WebSocket>),
+    Quic(
+        Connection,
+        FramedRead<wtransport::RecvStream, LengthDelimitedCodec>,
+    ),
+}
+pub struct Reader {
+    source: Source,
+    order: Order,
+}
+#[derive(Default)]
+struct Order {
+    last: u32,
+    barrier: u32,
+}
+impl Order {
+    fn accept(&mut self, n: u32, b: u32, reliable: bool) -> bool {
+        if n <= self.last
+            || (if reliable {
+                b != n
+            } else {
+                self.barrier == 0 || b != self.barrier
+            })
+        {
+            return false;
+        }
+        if reliable {
+            self.barrier = n
+        }
+        self.last = n;
+        true
+    }
+}
+pub fn websocket(socket: WebSocket) -> (Writer, Reader) {
+    let (tx, rx) = socket.split();
+    (
+        Writer::Ws(tx),
+        Reader {
+            source: Source::Ws(rx),
+            order: Order::default(),
+        },
+    )
+}
+impl Reader {
+    pub async fn recv(&mut self) -> Option<(u32, bool, Value)> {
+        loop {
+            let (bytes, reliable) = match &mut self.source {
+                Source::Ws(rx) => match rx.next().await?.ok()? {
+                    Message::Binary(b) => (b, true),
+                    Message::Ping(_) | Message::Pong(_) => continue,
+                    _ => return None,
+                },
+                Source::Quic(c, rx) => tokio::select! {
+                biased;
+                m=rx.next()=>(m?.ok()?.freeze(),true),
+                d=c.receive_datagram()=> (bytes::Bytes::copy_from_slice(&d.ok()?),false)
+                },
+            };
+            if bytes.len() > 4096 || bytes.len() < 9 {
+                return None;
+            }
+            let n = u32::from_be_bytes(bytes[..4].try_into().ok()?);
+            let barrier = u32::from_be_bytes(bytes[4..8].try_into().ok()?);
+            if !self.order.accept(n, barrier, reliable) {
+                if reliable {
+                    return None;
+                }
+                continue;
+            }
+            let mut de = rmp_serde::Deserializer::new(std::io::Cursor::new(&bytes[8..]));
+            de.set_max_depth(48);
+            let value = <Value as serde::Deserialize>::deserialize(&mut de).ok()?;
+            if de.position() != bytes.len() as u64 - 8 {
+                return None;
+            }
+            return Some((n, reliable, value));
+        }
+    }
+}
+impl Writer {
+    /// Independent state only. The caller must also supply a reliable checkpoint.
+    pub fn try_state(&self, value: &Value) -> bool {
+        let Self::Quic(c, _) = self else { return false };
+        let Some(limit) = c.max_datagram_size() else {
+            return false;
+        };
+        let Ok(bytes) = rmp_serde::to_vec_named(value) else {
+            return false;
+        };
+        bytes.len() <= limit && c.send_datagram(bytes).is_ok()
+    }
+
+    pub async fn send(&mut self, value: &Value) -> Result<()> {
+        let bytes = rmp_serde::to_vec_named(value)?;
+        ensure!(bytes.len() <= 8 * 1024 * 1024);
+        match self {
+            Self::Ws(tx) => tx.send(Message::Binary(bytes.into())).await?,
+            Self::Quic(_, tx) => {
+                tx.write_u32(bytes.len() as u32).await?;
+                tx.write_all(&bytes).await?;
+            }
+        }
+        Ok(())
+    }
+    pub async fn close(&mut self, code: u16, reason: &'static str) {
+        match self {
+            Self::Ws(tx) => {
+                let _ = tx
+                    .send(Message::Close(Some(CloseFrame {
+                        code,
+                        reason: reason.into(),
+                    })))
+                    .await;
+            }
+            Self::Quic(c, tx) => {
+                // QUIC connection errors are not browser session close codes.
+                let data = rmp_serde::to_vec_named(&serde_json::json!({"closeCode":code})).unwrap();
+                let _ = tx.write_u32(data.len() as u32).await;
+                let _ = tx.write_all(&data).await;
+                let _ = tx.finish().await;
+                c.close(0u32.into(), reason.as_bytes());
+            }
+        }
+    }
+}
+pub async fn listen(
+    bind: &str,
+    cert: &str,
+    key: &str,
+    path: &'static str,
+    allowed: fn(&str) -> bool,
+    serve: impl Fn(Writer, Reader) -> tokio::task::JoinHandle<Option<()>>
+    + Clone
+    + Send
+    + Sync
+    + 'static,
+) -> Result<()> {
+    let identity = Identity::load_pemfiles(cert, key).await?;
+    let config = ServerConfig::builder()
+        .with_bind_address(bind.parse()?)
+        .with_identity(identity)
+        .build();
+    let endpoint = Endpoint::server(config)?;
+    tokio::spawn(async move {
+        loop {
+            let incoming = endpoint.accept().await;
+            let serve = serve.clone();
+            tokio::spawn(async move {
+                let start = async {
+                    let request = incoming.await.ok()?;
+                    if request.path() != path || !request.origin().is_some_and(allowed) {
+                        request.forbidden().await;
+                        return None;
+                    }
+                    let c = request.accept().await.ok()?;
+                    let (tx, rx) = c.accept_bi().await.ok()?;
+                    let framed = LengthDelimitedCodec::builder()
+                        .max_frame_length(4096)
+                        .new_read(rx);
+                    Some((
+                        Writer::Quic(c.clone(), tx),
+                        Reader {
+                            source: Source::Quic(c, framed),
+                            order: Order::default(),
+                        },
+                    ))
+                };
+                if let Ok(Some((tx, rx))) =
+                    tokio::time::timeout(Duration::from_secs(6), start).await
+                {
+                    let _ = serve(tx, rx).await;
+                }
+            });
+        }
+    });
+    Ok(())
+}
+#[test]
+fn loss_duplicates_reordering_and_barriers() {
+    let mut o = Order::default();
+    assert!(!o.accept(2, 0, false));
+    assert!(o.accept(1, 1, true));
+    assert!(o.accept(4, 1, false));
+    assert!(!o.accept(4, 1, false));
+    assert!(!o.accept(3, 1, false));
+    assert!(!o.accept(6, 5, false));
+    assert!(o.accept(5, 5, true));
+    assert!(!o.accept(7, 1, false));
+    assert!(o.accept(8, 5, false));
+}
