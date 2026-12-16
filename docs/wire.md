@@ -79,4 +79,30 @@ JSON payload. Client inputs are limited to 16 KiB and server payloads to 8 MiB.
 Zero is a heartbeat echoed by the client. A server control word 0x80000000
 plus a 16-bit close code ends the session. Match commands, delta chains and
 final results all need ordered delivery. Independent replaceable snapshots
-and input datagrams use the separate real-time session adapter.
+can use the separate real-time session adapter. Absolute match inputs can also use the option below.
+
+### Latest position inputs
+
+Use `connectMatch({inputDelivery:"latest", ...})` only for absolute, replaceable
+targets. All `sendInput` payloads of that game must have this property. Buttons,
+increments and discrete events must not be sent as positions. The manifest
+must independently permit this mode. A non-spectator can offer byte 3 on the
+bidirectional stream. Reply 3 selects binary plus datagrams. Replies 2 and 1
+select the ordinary ordered protocol. A client must reject unsolicited 3.
+Authentication, state, deltas, signals, leave and final results remain reliable.
+
+After initial state, one datagram contains a single raw binary Input envelope
+(no length prefix, at most 1000 bytes). Its nonzero uint32 sequence increases
+without wrapping. It is independent of the reliable replay cursor. Missing
+numbers are normal. The receiver keeps one newest target per authenticated
+connection, ignoring duplicates and older samples. On a tick Arena consumes
+at most one target per seat and passes an input event with `sampleSeq`.
+Live snapshots trigger a separate four-byte big-endian datagram containing
+the highest applied sample sequence. The acknowledgement can supersede
+skipped targets and makes no claim about checkpoint persistence.
+
+The browser marks callbacks `onInputSent(seq,"latest")` and `onAck(seq,"latest")`.
+Only the most recent unacknowledged target is retried after 100 ms of silence.
+On reconnection the last target is restored even after acknowledgement, using
+the new transport's sequence space. WebSocket and JSON continue to use the
+reliable command protocol. The SDK never sends a ticket in a datagram.

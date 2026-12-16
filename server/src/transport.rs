@@ -158,6 +158,7 @@ pub async fn listen(
         bind,
         cert,
         key,
+        0,
         move |url, origin| (url == path && allowed(origin)).then_some(()),
         move |(), c, tx, rx| {
             let framed = LengthDelimitedCodec::builder()
@@ -184,6 +185,7 @@ pub(crate) async fn accept_sessions<T, F>(
     bind: &str,
     cert: &str,
     key: &str,
+    rcvbuf: usize,
     route: impl Fn(&str, &str) -> Option<T> + Send + Sync + Clone + 'static,
     serve: impl Fn(T, Connection, wtransport::SendStream, wtransport::RecvStream) -> F
     + Clone
@@ -196,8 +198,12 @@ where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
     let identity = Identity::load_pemfiles(cert, key).await?;
+    let socket = std::net::UdpSocket::bind(bind.parse::<std::net::SocketAddr>()?)?;
+    if rcvbuf != 0 {
+        socket2::SockRef::from(&socket).set_recv_buffer_size(rcvbuf)?;
+    }
     let config = ServerConfig::builder()
-        .with_bind_address(bind.parse()?)
+        .with_bind_socket(socket)
         .with_identity(identity)
         .build();
     let endpoint = Endpoint::server(config)?;
