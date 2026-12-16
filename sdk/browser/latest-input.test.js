@@ -1,6 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { connectMatch, WireCodec } from "./match-v1.js";
+import {
+  connectMatch,
+  WireCodec,
+  PROTOBUF,
+  JSON_PROTOCOL,
+} from "./match-v1.js";
 
 const SCHEMA = {
   Input: { x: [1, "sint32"] },
@@ -50,7 +55,10 @@ function serverCodec() {
   };
 }
 
-function installTransport(t, { reply = 3, maxDatagramSize = 1200, gateDatagrams = false } = {}) {
+function installTransport(
+  t,
+  { reply = 3, maxDatagramSize = 1200, gateDatagrams = false, wtFails = false } = {},
+) {
   const sessions = [];
   const sockets = [];
   const previous = [globalThis.WebSocket, globalThis.WebTransport];
@@ -64,7 +72,9 @@ function installTransport(t, { reply = 3, maxDatagramSize = 1200, gateDatagrams 
     protocol = "";
     constructor(url, protocols) {
       this.url = String(url);
-      this.requested = protocols;
+      const list = protocols == null ? [] : [].concat(protocols);
+      this.requested = list;
+      this.protocol = list.length === 1 ? list[0] : JSON_PROTOCOL;
       sockets.push(this);
       queueMicrotask(() => this.onopen?.());
     }
@@ -80,6 +90,12 @@ function installTransport(t, { reply = 3, maxDatagramSize = 1200, gateDatagrams 
 
   globalThis.WebTransport = class {
     constructor() {
+      if (wtFails) {
+        this.ready = Promise.reject(new Error("WebTransport unavailable"));
+        this.closed = new Promise(() => {});
+        sessions.push(this);
+        return;
+      }
       this.offers = [];
       this.streamWrites = [];
       this.datagramWrites = [];
@@ -142,6 +158,23 @@ function installTransport(t, { reply = 3, maxDatagramSize = 1200, gateDatagrams 
   };
 
   return { sessions, sockets };
+}
+
+async function connectWsOnly(t, { encoding = "auto" } = {}) {
+  const env = installTransport(t);
+  const codec = new WireCodec();
+  const client = connectMatch({
+    encoding,
+    context: {
+      matchId: "m",
+      ticket: "t",
+      release: "r1",
+      wsUrl: "wss://example.org/ws/m",
+    },
+  });
+  t.after(() => client.dispose());
+  await flush();
+  return { client, ws: env.sockets[0], codec, env };
 }
 
 async function syncLatest(t, opts) {
@@ -298,4 +331,54 @@ test("a lost direct connection restores an acknowledged target over WS without a
   assert.ok(client.sendInput({x:82}));
   const inputs = ws.sent.map(x=>JSON.parse(x)).filter(x=>x.type==="input");
   assert.deepEqual(inputs.map(x=>[x.seq,x.payload.x]), [[1,81],[2,82]]);
+});
+
+test("encoding protobuf WebSocket offers only PROTOBUF subprotocol", async (t) => {
+  const { ws, codec } = await connectWsOnly(t, { encoding: "protobuf" });
+  assert.deepEqual(ws.requested, [PROTOBUF]);
+  assert.equal(ws.protocol, PROTOBUF);
+  const auth = codec.decode(new Uint8Array(ws.sent[0]));
+  assert.equal(auth.type, "auth");
+  assert.equal(auth.protocol, 1);
+});
+
+test("encoding json WebSocket offers only JSON_PROTOCOL subprotocol", async (t) => {
+  const { ws } = await connectWsOnly(t, { encoding: "json" });
+  assert.deepEqual(ws.requested, [JSON_PROTOCOL]);
+  assert.equal(ws.protocol, JSON_PROTOCOL);
+});
+
+test("encoding auto WebSocket offers PROTOBUF and JSON_PROTOCOL", async (t) => {
+  const { ws } = await connectWsOnly(t, { encoding: "auto" });
+  assert.deepEqual(ws.requested, [PROTOBUF, JSON_PROTOCOL]);
+});
+
+test("WebSocket login auth sends protocol version 1", async (t) => {
+  const { ws } = await connectWsOnly(t, { encoding: "json" });
+  assert.equal(ws.sent.length, 1);
+  const parsed = JSON.parse(ws.sent[0]);
+  assert.equal(parsed.type, "auth");
+  assert.equal(parsed.ticket, "t");
+  assert.equal(parsed.protocol, 1);
+});
+
+test("WebTransport failure falls back to WebSocket with strict protobuf subprotocol", async (t) => {
+  const env = installTransport(t, { wtFails: true });
+  const client = connectMatch({
+    encoding: "protobuf",
+    context: {
+      matchId: "m",
+      ticket: "t",
+      wtUrl: "https://example.org/wt/m",
+      wsUrl: "wss://example.org/ws/m",
+    },
+  });
+  t.after(() => client.dispose());
+  await flush();
+  await flush();
+  assert.equal(env.sessions.length, 1);
+  assert.ok(env.sockets.length >= 1);
+  const ws = env.sockets[0];
+  assert.deepEqual(ws.requested, [PROTOBUF]);
+  assert.equal(ws.protocol, PROTOBUF);
 });

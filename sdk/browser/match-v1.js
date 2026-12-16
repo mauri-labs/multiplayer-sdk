@@ -34,7 +34,9 @@ export function connectMatch({
     replaying = false,
     next = 1;
   let codec, connecting, retryDirectAt = 0;
-  let legacyJson = encoding === "json";
+  if (!["auto", "json", "protobuf"].includes(encoding)) throw TypeError("Invalid Arena encoding");
+  const jsonOnly = encoding === "json";
+  const protobufOnly = encoding === "protobuf";
   let synced = false,
     disposed = false,
     ended = false;
@@ -200,8 +202,8 @@ export function connectMatch({
     if (context.wtUrl && typeof WebTransport === "function" && Date.now() >= retryDirectAt) {
       const attempt = connecting = new AbortController();
       const target = context;
-      const askLatest = wantLatest && !target.spectator && !legacyJson;
-      directMatch(target, legacyJson, attempt.signal, askLatest).then(ws => {
+      const askLatest = wantLatest && !target.spectator && !jsonOnly;
+      directMatch(target, encoding, attempt.signal, askLatest).then(ws => {
         connecting = undefined;
         if (disposed || ended || context !== target) {
           ws.close();
@@ -221,22 +223,28 @@ export function connectMatch({
       : new URL("/ws/" + encodeURIComponent(context.matchId), location.href);
     if (url.protocol === "https:") url.protocol = "wss:";
     if (url.protocol === "http:") url.protocol = "ws:";
-    const ws = legacyJson
-      ? new WebSocket(url)
-      : new WebSocket(url, [PROTOBUF, JSON_PROTOCOL]);
+    const protocols = jsonOnly
+      ? [JSON_PROTOCOL]
+      : protobufOnly
+        ? [PROTOBUF]
+        : [PROTOBUF, JSON_PROTOCOL];
+    const ws = new WebSocket(url, protocols);
     attach(ws);
   }
   function attach(ws) {
     codec = new WireCodec();
     ws.binaryType = "arraybuffer";
-    let opened = false;
     detachLatest();
     const gen = latestGen;
     socket = ws;
     synced = false;
     ws.onopen = () => {
-      opened = true;
-      send({ type: "auth", ticket: context.ticket, protocol: 2 });
+      if (ws.protocol !== PROTOBUF && ws.protocol !== JSON_PROTOCOL ||
+          protobufOnly && ws.protocol !== PROTOBUF || jsonOnly && ws.protocol !== JSON_PROTOCOL) {
+        ws.close(4406, "Unexpected match codec");
+        return;
+      }
+      send({ type: "auth", ticket: context.ticket, protocol: 1 });
     };
     if (ws.latest) {
       ws.ondatagram = (data) => acceptLatestAck(data, ws, gen);
@@ -250,10 +258,7 @@ export function connectMatch({
             ? codec.decode(event.data)
             : JSON.parse(event.data);
       } catch {
-        if (ws.protocol === PROTOBUF) {
-          legacyJson = true;
-          ws.close(4000, "retry JSON");
-        }
+        ws.close(4406, "Invalid match frame");
         return;
       }
       if (message.type === "schema") {
@@ -334,12 +339,6 @@ export function connectMatch({
       detachLatest();
       if (disposed || ended) return;
       if (ws.direct && event.code === 1006) retryDirectAt = Date.now() + 60000;
-      if (event.code === 4406) legacyJson = true;
-      if (!opened && !legacyJson) {
-        legacyJson = true;
-        later(open);
-        return;
-      }
       if (event.code === 4409 || event.code === 4403) {
         onStatus("Место недоступно");
         return;
@@ -855,7 +854,9 @@ export class MatchFrames {
   }
 }
 
-async function directMatch(context, json, signal, askLatest = false) {
+async function directMatch(context, encoding, signal, askLatest = false) {
+  const json = encoding === "json";
+  const strict = encoding === "protobuf";
   const url = new URL(context.wtUrl);
   if (url.protocol !== "https:" || url.username || url.password ||
       url.search || url.hash || url.pathname !== "/wt/" + context.matchId)
@@ -891,15 +892,18 @@ async function directMatch(context, json, signal, askLatest = false) {
         datagrams?.writable &&
         datagrams?.readable &&
         maxDg >= 1000;
-      // Only a codec offer is sent before fallback is ruled out.
+      // Transport codes unchanged: 1 JSON, 2 Protobuf, 3 Protobuf + latest.
       const offered = json ? 1 : offerLatest ? 3 : 2;
       await writer.write(Uint8Array.of(offered));
       const { value, done } = await reader.read();
       if (done || value.length !== 1) throw Error("Unexpected match codec");
       const selected = value[0];
       if (selected === 3 && offered !== 3) throw Error("Unexpected match codec");
-      if (selected !== 1 && (json || (selected !== 2 && selected !== 3)))
-        throw Error("Unexpected match codec");
+      const accepted =
+        selected === 1
+          ? json || !strict
+          : !json && (selected === 2 || selected === 3);
+      if (!accepted) throw Error("Unexpected match codec");
       if (selected === 3) {
         dgWriter = datagrams.writable.getWriter();
         dgReader = datagrams.readable.getReader();
