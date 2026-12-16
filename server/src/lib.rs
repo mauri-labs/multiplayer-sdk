@@ -1,4 +1,8 @@
 //! Shared native multiplayer primitives. No dependency on a portal, database or renderer.
+pub mod affinity;
+pub mod latest;
+#[cfg(feature="transport")]
+pub mod endpoint_loop;
 pub mod db_jobs;
 pub mod metrics;
 pub mod persistence;
@@ -30,3 +34,9 @@ pub mod pressure;
 pub mod outbox;
 pub mod history;
 pub mod transfers;
+
+#[cfg(feature="transport")]
+pub mod transport;
+
+#[cfg(feature="transport")]
+pub mod match_stream;

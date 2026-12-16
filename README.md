@@ -343,3 +343,28 @@ discard before retrying a withheld frame. Delegated encoding requests full rows.
 Use [clients/rust](clients/rust) for a Rust seat. The optional arena-protobuf
 feature enables the binary wire codec. Only the example uses a rendering
 engine as a development dependency. See [simulation and backpressure](docs/simulation.md).
+
+## Binary browser sessions
+
+Enable the Rust server feature `transport`. Pass the same session handler to
+`transport::listen` and `transport::websocket`. The host validates WS origin
+before upgrade and supplies an exact origin predicate and HTTP/3 path for QUIC.
+Use one `gameConnector()` per browser session manager. Pass a trusted HTTPS
+URL, wsUrl, AbortSignal and a replaceable predicate. The socket adapter accepts
+a ticket string followed by JSON-compatible application objects serialized as
+strings. Only binary MessagePack crosses the network. A new connection needs a
+fresh ticket once the previous one has sent credentials.
+
+WS messages and QUIC datagrams carry one frame each. The single client-opened
+bidirectional stream prefixes each frame with a big-endian u32 byte length.
+Client frames have two big-endian u32 words before the MessagePack value.
+Sequence starts at one. Reliable frames set the second word to their own
+sequence. Datagrams repeat the most recent reliable sequence. Ignore duplicates,
+late datagrams and datagrams ahead of their reliable barrier. Never put a
+one-shot event or dependent delta in a datagram. Retry unconfirmed input with
+the same simulation ticks. Every tenth input frame including the initial ticket
+in the count, large frames and congested writes use the stream. Limit input
+to 4096 bytes including both words. Server messages carry a MessagePack value
+up to 8 MiB. The stream reserves closeCode for terminal control. The optional
+onstate callback handles independent snapshots from try_state and must reject
+stale simulation ticks. Keep reliable checkpoints for loss repair.

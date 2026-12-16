@@ -7,6 +7,8 @@
   "exports": {
     "./match": "./sdk/browser/match-v1.js",
     "./local": "./sdk/browser/local.js",
+    "./transport": "./sdk/browser/transport.js",
+    "./msgpack": "./sdk/browser/msgpack.js",
     "./session": "./sdk/browser/session.js",
     "./events": "./sdk/browser/events.js",
     "./motion": "./sdk/browser/motion.js",

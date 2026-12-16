@@ -1,14 +1,19 @@
-//! Arena protocol 2 for native and Web transports. One session belongs to one seat.
-//! The host owns the socket, ticket renewal and reconnect policy.
+//! Arena protocol 1 for native and Web transports. One session belongs to one seat.
+//! Immutable modern sequenced input and nested state. The host owns the socket,
+//! ticket renewal and reconnect policy.
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
-/// Offer these WebSocket subprotocols in preference order. A legacy socket
-/// with no negotiated subprotocol uses JSON text.
+/// Offer these WebSocket subprotocols in preference order (`auto`).
+/// Always negotiate an explicit Arena subprotocol; never open an unnegotiated socket.
 #[cfg(feature = "arena-protobuf")]
 pub const PROTOCOLS: &[&str] = &[arena_wire::PROTOBUF, arena_wire::JSON];
 #[cfg(not(feature = "arena-protobuf"))]
 pub const PROTOCOLS: &[&str] = &["arena.json.v1"];
+
+/// First-party strict Protobuf: offer only `arena.protobuf.v1` with no JSON downgrade.
+#[cfg(feature = "arena-protobuf")]
+pub const PROTOBUF_PROTOCOLS: &[&str] = &[arena_wire::PROTOBUF];
 
 /// Encode outgoing session values and decode incoming binary frames only
 /// when the socket selected PROTOBUF. Keep one fresh Codec per connection.
@@ -21,6 +26,8 @@ fn arena_binary_auth_and_state() {
     let mut seat = Session::new("table");
     let auth = seat.open("example").unwrap();
     assert_eq!(PROTOCOLS[0], wire::PROTOBUF);
+    assert_eq!(PROTOBUF_PROTOCOLS, &[wire::PROTOBUF]);
+    assert_eq!(auth["protocol"], 1);
     let mut client = wire::Codec::default();
     let mut server = wire::Codec::default();
     assert_eq!(server.decode(&client.encode(&auth).unwrap()).unwrap(), auth);
@@ -84,7 +91,7 @@ impl Session {
             return Err("inactive seat");
         }
         self.ready = false;
-        Ok(json!({"type":"auth","ticket":ticket,"protocol":2}))
+        Ok(json!({"type":"auth","ticket":ticket,"protocol":1}))
     }
     pub fn input(&mut self, payload: Value) -> Result<Value, &'static str> {
         if !self.ready || self.finished {
@@ -126,10 +133,22 @@ impl Session {
             Some("state") | Some("ack") => {}
             _ => return Err("unknown frame"),
         }
-        let ack = frame["ack"]
-            .as_u64()
+        let applied = frame
+            .get("processedAck")
+            .and_then(Value::as_u64)
+            .or_else(|| frame.get("ack").and_then(Value::as_u64))
             .filter(|n| *n <= MAX_SEQ)
             .ok_or("invalid ack")?;
+        let saved = match frame.get("ack") {
+            None | Some(Value::Null) => applied,
+            Some(v) => {
+                let n = v.as_u64().filter(|n| *n <= MAX_SEQ).ok_or("invalid ack")?;
+                if n > applied {
+                    return Err("invalid ack");
+                }
+                n
+            }
+        };
         if frame["type"] == "state" {
             let tick = frame["tick"].as_u64().ok_or("invalid tick")?;
             if self.tick.is_none_or(|previous| tick >= previous) {
@@ -137,11 +156,13 @@ impl Session {
                 self.tick = Some(tick);
             }
         }
-        self.next = self.next.max(ack + 1);
-        self.pending.retain(|seq, _| *seq > ack);
+        self.next = self.next.max(applied + 1);
+        self.pending.retain(|seq, _| *seq > saved);
         if !self.ready {
             self.ready = true;
-            update.resend.extend(self.pending.values().cloned());
+            update
+                .resend
+                .extend(self.pending.range(applied + 1..).map(|(_, v)| v.clone()));
         }
         Ok(update)
     }
@@ -153,7 +174,7 @@ mod tests {
     fn reconnect_replays_only_uncommitted_commands() {
         let mut s = Session::new("a");
         assert!(s.input(json!(0)).is_err());
-        assert_eq!(s.open("first").unwrap()["protocol"], 2);
+        assert_eq!(s.open("first").unwrap()["protocol"], 1);
         let mut state = json!({"type":"state","matchId":"a","tick":4,"ack":7,"view":{"x":2}});
         assert_eq!(s.receive(&state).unwrap().view.unwrap()["x"], 2);
         assert_eq!(s.input(json!(1)).unwrap()["seq"], 8);
@@ -170,5 +191,24 @@ mod tests {
         assert_eq!(s.receive(&end).unwrap().result.unwrap()["winner"], 1);
         assert_eq!(s.receive(&end).unwrap(), Update::default());
         assert!(s.input(json!(0)).is_err());
+    }
+
+    #[test]
+    fn processed_ack_drives_flow_control_while_ack_retains_durable() {
+        let mut s = Session::new("a");
+        s.open("t").unwrap();
+        let state = json!({
+            "type":"state","matchId":"a","tick":1,
+            "processedAck":7,"ack":5,"view":{"x":1}
+        });
+        assert!(s.receive(&state).unwrap().resend.is_empty());
+        assert_eq!(s.input(json!(1)).unwrap()["seq"], 8);
+        let retained = s.input(json!(2)).unwrap();
+        s.open("renew").unwrap();
+        let again = json!({
+            "type":"state","matchId":"a","tick":2,
+            "processedAck":8,"ack":5,"view":{"x":2}
+        });
+        assert_eq!(s.receive(&again).unwrap().resend, vec![retained]);
     }
 }
