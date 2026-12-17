@@ -98,8 +98,16 @@ fn snapshot_subject(prefix: &str) -> String {
 }
 
 async fn connect_with_retry(url: &str) -> async_nats::Client {
+    let addr = url.parse::<async_nats::ServerAddr>().ok();
     loop {
-        match async_nats::connect(url).await {
+        let options = match addr.as_ref().and_then(|a| a.username().zip(a.password())) {
+            Some((user, password)) => async_nats::ConnectOptions::with_user_and_password(
+                user.to_owned(),
+                password.to_owned(),
+            ),
+            None => async_nats::ConnectOptions::new(),
+        };
+        match options.connect(url).await {
             Ok(c) => return c,
             Err(_) => tokio::time::sleep(Duration::from_secs(1)).await,
         }
