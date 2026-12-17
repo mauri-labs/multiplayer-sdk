@@ -24,6 +24,9 @@ Hosts own the resync policy. The pose codec takes quantized positions, a roster
 and a baseline. It can address changed slots by list, bitmap or full roster.
 Using the journal alone does not change the packet format. For server delivery,
 pass structured values directly to the writer to avoid intermediate JSON text.
+Browser `motionReader` and Swift `MultiplayerMotion` keep roster revision, base
+tick and poses after `reset`. Each `read` or `decode` requires that roster and
+base to match the packet header. Capacity stays at most 255 slots.
 
 A fixed match assigns seats up front. Dynamic rooms use Rooms::load to serialize
 initialization per key and Rooms::unload to release idle instances without
@@ -43,8 +46,9 @@ Run cargo test --manifest-path server/Cargo.toml and cargo test
 Native rules implement server::runtime::Rules. The same execution step handles
 projection, scheduling and optional snapshots for native and Wasm instances.
 MemoryStore retains a single in-process recovery image. Arena supplies its
-own lease-fenced PostgreSQL writer. The browser motion decoder is exported
-at /motion. Swift hosts can compile native/Motion.swift into their target.
+own lease-fenced PostgreSQL writer. The browser exports `motionReader` from
+/motion. Call `reset(roster, tick, poses)` before applying deltas. Swift hosts
+can compile native/Motion.swift into their target with the same reset contract.
 
 For a live room, give each recipient a replication::Delivery cursor. Reset it
 at the admission revision when switching visibility groups. Supply an ordered
@@ -170,16 +174,18 @@ not bytes or admission. Large displacements are sent immediately.
 RowStream::encode_components(rows, column)
 can replace one changed array element with a negative column and [index,value].
 For snapshots with at least eight rows, vector edits with up to eight
-components can share a vectors field [column,base64,"xor1"]. Each record contains an
-unsigned LEB128 header (twice the gap from the next final slot plus a mode bit),
-a one-byte component mask and values in ascending bit order. Mode zero sends
-little-endian f32 values. Mode one sends unsigned LEB128 XORs of old and new
-f32 bits when smaller. Each old component must be exactly representable as
-finite f32. Normalize either old zero to positive zero before XOR. The first gap starts at slot
-zero. Only exactly representable changes enter this stream. Other columns of the same
-slot may change in patch in the same revision. Reject duplicate writes to a
-column across streams, including negative component keys. Apply membership first.
-Deploy the matching browser rowStream decoder with the sender.
+components can share a vectors field [column, bin, "xor1"]. The middle element is
+raw MessagePack binary (`serialize_bytes` / `Uint8Array`), kept on `RowPacket`
+outside the JSON body until wire encode. Each record contains an unsigned LEB128
+header (twice the gap from the next final slot plus a mode bit), a one-byte
+component mask and values in ascending bit order. Mode zero sends little-endian
+f32 values. Mode one sends unsigned LEB128 XORs of old and new f32 bits when
+smaller. Each old component must be exactly representable as finite f32.
+Normalize either old zero to positive zero before XOR. The first gap starts at
+slot zero. Only exactly representable changes enter this stream. Other columns
+of the same slot may change in patch in the same revision. Reject duplicate
+writes to a column across streams, including negative component keys. Apply
+membership first. Deploy the matching browser rowStream decoder with the sender.
 
 timing::InputQueue reads ahead on a caller-supplied executor while the session
 prepares a snapshot. Give it a positive capacity and a reader returning the
@@ -357,10 +363,11 @@ Enable the Rust server feature `transport`. Pass the same session handler to
 `transport::listen` and `transport::websocket`. The host validates WS origin
 before upgrade and supplies an exact origin predicate and HTTP/3 path for QUIC.
 Use one `gameConnector()` per browser session manager. Pass a trusted HTTPS
-URL, wsUrl, AbortSignal and a replaceable predicate. The socket adapter accepts
-a ticket string followed by JSON-compatible application objects serialized as
-strings. Only binary MessagePack crosses the network. A new connection needs a
-fresh ticket once the previous one has sent credentials.
+URL, wsUrl, AbortSignal and a replaceable predicate. `binarySocket` accepts a
+ticket string then JSON-compatible application values, encodes them as
+MessagePack, and replaces each inbound `message` `data` with the plain decoded
+value. Host `Reader::recv` deserializes each frame body into a typed value.
+A new connection needs a fresh ticket once the previous one has sent credentials.
 
 WS messages and QUIC datagrams carry one frame each. The single client-opened
 bidirectional stream prefixes each frame with a big-endian u32 byte length.
@@ -374,4 +381,6 @@ in the count, large frames and congested writes use the stream. Limit input
 to 4096 bytes including both words. Server messages carry a MessagePack value
 up to 8 MiB. The stream reserves closeCode for terminal control. The optional
 onstate callback handles independent snapshots from try_state and must reject
-stale simulation ticks. Keep reliable checkpoints for loss repair.
+stale simulation ticks. Keep reliable checkpoints for loss repair. See
+sdk/browser/transport.test.js and the server transport typed-frame tests for
+focused coverage of encode, decode and rejection paths.

@@ -22,6 +22,8 @@ pub struct Step {
     pub outcome: Option<Value>,
     pub views: Vec<(usize, Value)>,
     pub checkpoint: Option<Vec<u8>>,
+    pub event_buffer: Vec<Value>,
+    pub seat_buffer: Vec<usize>,
 }
 
 use std::{future::Future, pin::Pin};
@@ -171,32 +173,41 @@ impl<I: Rules> Simulation<I> {
             }
             let run = || -> Result<Step> {
                 ensure!(owns(), "match ownership lost before guest step");
+                let input = Value::Array(events);
                 let outcome = if advance {
                     {
                         let start = Instant::now();
-                        let outcome =
-                            instance.advance((clock / 1000) as u64, dt, &Value::Array(events));
+                        let outcome = instance.advance((clock / 1000) as u64, dt, &input);
                         metrics.step(start.elapsed());
                         outcome?
                     }
                 } else {
                     None
                 };
+                let Value::Array(mut events) = input else {
+                    unreachable!()
+                };
+                events.clear();
+                if events.capacity() > 4096 {
+                    events.shrink_to_fit();
+                }
                 let (schedule, outcome): (Option<Schedule>, _) = match outcome {
-                    Some(v) if v.get("$arena").is_some() => {
-                        (Some(serde_json::from_value(v["$arena"].clone())?), None)
+                    Some(mut v) if v.get("$arena").is_some() => {
+                        let arena = v["$arena"].take();
+                        (Some(serde_json::from_value(arena)?), None)
                     }
                     other => (None, other),
                 };
-                let selected = if outcome.is_some() {
-                    (0..seats).collect()
+                let views = if outcome.is_some() {
+                    (0..seats)
+                        .map(|seat| Ok((seat, instance.view(seat as u32)?)))
+                        .collect::<Result<_>>()?
                 } else {
                     view_seats
+                        .iter()
+                        .map(|&seat| Ok((seat, instance.view(seat as u32)?)))
+                        .collect::<Result<_>>()?
                 };
-                let views = selected
-                    .into_iter()
-                    .map(|seat| Ok((seat, instance.view(seat as u32)?)))
-                    .collect::<Result<_>>()?;
                 let marked = allow_marker && schedule.as_ref().is_some_and(|s| s.checkpoint);
                 let checkpoint = if (save || marked) && outcome.is_none() {
                     Some(instance.save()?)
@@ -208,6 +219,8 @@ impl<I: Rules> Simulation<I> {
                     outcome,
                     views,
                     checkpoint,
+                    event_buffer: events,
+                    seat_buffer: view_seats,
                 })
             };
             let step = run();
@@ -352,5 +365,81 @@ mod tests {
         assert!(drive(&mut a, true, false).await.is_err());
         let mut b = pool.open(0, Guest::init).await.unwrap();
         drive(&mut b, true, false).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn step_returns_cleared_empty_buffers() {
+        let pool = SimulationPool::new(1, 2, &[]).unwrap();
+        let mut sim = pool.open(0, Guest::init).await.unwrap();
+        let step = sim
+            .step(
+                Default::default(),
+                move || true,
+                1000,
+                10,
+                vec![],
+                true,
+                vec![],
+                2,
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(step.event_buffer.is_empty());
+        assert!(step.seat_buffer.is_empty());
+    }
+
+    #[tokio::test]
+    async fn step_returns_buffers_for_arena_reuse() {
+        let pool = SimulationPool::new(1, 2, &[]).unwrap();
+        let mut sim = pool.open(0, Guest::init).await.unwrap();
+        let mut events = vec![Value::Bool(true)];
+        events.reserve(5000);
+        let mut seats = vec![1usize];
+        seats.reserve(5000);
+        let first = sim
+            .step(
+                Default::default(),
+                move || true,
+                1000,
+                10,
+                events,
+                true,
+                seats,
+                2,
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(first.event_buffer.is_empty());
+        assert!(first.event_buffer.capacity() <= 4096);
+        assert_eq!(first.seat_buffer, [1]);
+        assert!(first.seat_buffer.capacity() >= 5000);
+
+        events = first.event_buffer;
+        seats = first.seat_buffer;
+        events.push(Value::Bool(false));
+        seats.push(0);
+
+        let second = sim
+            .step(
+                Default::default(),
+                move || true,
+                2000,
+                10,
+                events,
+                false,
+                seats,
+                2,
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(second.event_buffer.is_empty());
+        assert_eq!(second.seat_buffer, [1, 0]);
+        assert_eq!(second.views, vec![(1, Value::from(1)), (0, Value::from(0))]);
     }
 }

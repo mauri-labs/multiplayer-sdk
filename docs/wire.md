@@ -12,7 +12,7 @@ Use the [browser client](../sdk/browser/match-v1.js) for negotiation: `encoding:
 4. Send input with seq and payload. Start at processedAck + 1. On reconnect wait for the first state and replay the retained suffix above its processedAck in order. A sequence_gap error includes expectedSeq. Signal and reaction have no sequence number and may specify teamOnly.
 5. Leave resigns. A disconnect permits recovery. Finished carries status and can include a player result. Observers receive public projections only. Binary clients see spectatorView as the observer's top-level projection. Arena removes this nested duplicate from player packets.
 
-Client frames are limited to 16 KiB. JSON uses lower camel case and lowercase kinds. This is the original JSON contract, independent of ProtoJSON. Lobby HTTP, launch context and the rules ABI are unchanged.
+Client frames are limited to 16 KiB. JSON uses lower camel case and lowercase kinds. This is the original JSON contract, independent of ProtoJSON. Lobby HTTP and launch context stay as before. The rules guest ABI (`mauri:match-rules@1.0.0`) carries MessagePack `list<u8>` for map reads, init config, advance events, view, save and restore. Payload schemas follow the JSON data model selected by the game release.
 
 ## Two cumulative input cursors
 

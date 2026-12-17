@@ -17,7 +17,8 @@ use tokio::{
 };
 
 const MAX: usize = 1024 * 1024;
-#[derive(Serialize, Deserialize)]
+const MAX_IPC_DEPTH: usize = 48;
+#[derive(Serialize, Deserialize, PartialEq, Debug)]
 struct Step<S, C> {
     owner: Owner,
     tick: u64,
@@ -25,7 +26,7 @@ struct Step<S, C> {
     state: S,
     input: C,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq, Debug)]
 struct ResultFrame<S, R> {
     owner: Owner,
     tick: u64,
@@ -42,6 +43,26 @@ pub(crate) fn length(n: usize) -> io::Result<u32> {
     }
     Ok(n as u32)
 }
+fn encode_named<T: Serialize + ?Sized>(value: &T) -> io::Result<Vec<u8>> {
+    let bytes = rmp_serde::to_vec_named(value)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    length(bytes.len())?;
+    Ok(bytes)
+}
+fn decode_exact<T: DeserializeOwned>(bytes: &[u8]) -> io::Result<T> {
+    length(bytes.len())?;
+    let mut de = rmp_serde::Deserializer::new(std::io::Cursor::new(bytes));
+    de.set_max_depth(MAX_IPC_DEPTH);
+    let value = T::deserialize(&mut de)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    if de.position() != bytes.len() as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "trailing messagepack bytes",
+        ));
+    }
+    Ok(value)
+}
 /// Run in a dedicated child before starting network services. The callback
 /// must be deterministic and side-effect free because a failed step can retry.
 pub fn serve<S, C, R>(apply: fn(&mut S, C) -> R) -> io::Result<()>
@@ -57,22 +78,22 @@ where
             sequence,
             mut state,
             input,
-        }: Step<S, C> = serde_json::from_slice(bytes)?;
+        }: Step<S, C> = decode_exact(bytes)?;
         let result = apply(&mut state, input);
-        let bytes = serde_json::to_vec(&ResultFrame {
+        encode_named(&ResultFrame {
             owner,
             tick,
             sequence,
             state,
             result,
-        })?;
-        Ok(bytes)
+        })
     })
 }
 
 pub(crate) fn serve_frames(mut reply: impl FnMut(&[u8]) -> io::Result<Vec<u8>>) -> io::Result<()> {
     let mut reader = io::stdin().lock();
     let mut writer = io::stdout().lock();
+    let mut request = Vec::new();
     loop {
         let mut size = [0u8; 4];
         if reader.read(&mut size[..1])? == 0 {
@@ -81,9 +102,9 @@ pub(crate) fn serve_frames(mut reply: impl FnMut(&[u8]) -> io::Result<Vec<u8>>) 
         reader.read_exact(&mut size[1..])?;
         let n = u32::from_be_bytes(size) as usize;
         length(n)?;
-        let mut bytes = vec![0; n];
-        reader.read_exact(&mut bytes)?;
-        let bytes = reply(&bytes)?;
+        request.resize(n, 0);
+        reader.read_exact(&mut request)?;
+        let bytes = reply(&request)?;
         writer.write_all(&length(bytes.len())?.to_be_bytes())?;
         writer.write_all(&bytes)?;
         writer.flush()?;
@@ -354,7 +375,7 @@ impl<S: Clone + Serialize + DeserializeOwned, C: Clone + Serialize> Stream<S, C>
     ) -> Option<Applied<R>> {
         let old = self.owner();
         let tick = self.authority.snapshot().tick.checked_add(1)?;
-        let sequence = self.authority.enqueue(input.clone()).ok()?;
+        let sequence = self.authority.enqueue(input).ok()?;
         let deadline = now.saturating_add(pool.deadline.as_millis() as u64 + 1);
         let offer = if desired != old.worker {
             self.authority.prepare(old, desired, now, deadline).ok()
@@ -367,19 +388,27 @@ impl<S: Clone + Serialize + DeserializeOwned, C: Clone + Serialize> Stream<S, C>
             if candidate.worker == 0 {
                 return None;
             }
-            let data = serde_json::to_vec(&Step {
+            let input = &self
+                .authority
+                .snapshot()
+                .pending
+                .iter()
+                .rev()
+                .find(|i| i.sequence == sequence)?
+                .command;
+            let data = encode_named(&Step {
                 owner: candidate,
                 tick,
                 sequence,
                 state: self.state(),
-                input: &input,
+                input,
             })
             .ok()?;
             let reply = pool
                 .exchange(pool.routes.select(candidate.worker), &data, None)
                 .await
                 .ok()?;
-            let r: ResultFrame<S, R> = serde_json::from_slice(&reply).ok()?;
+            let r: ResultFrame<S, R> = decode_exact(&reply).ok()?;
             (r.owner == candidate && r.tick == tick && r.sequence == sequence).then_some(r)
         };
         let reply = timeout(pool.deadline, remote).await.ok().flatten();
@@ -397,6 +426,15 @@ impl<S: Clone + Serialize + DeserializeOwned, C: Clone + Serialize> Stream<S, C>
             Some(r) if !failed => (r.state, r.result),
             _ => {
                 let mut state = self.state().clone();
+                let input = self
+                    .authority
+                    .snapshot()
+                    .pending
+                    .iter()
+                    .rev()
+                    .find(|i| i.sequence == sequence)?
+                    .command
+                    .clone();
                 let result = apply(&mut state, input);
                 (state, result)
             }
@@ -451,5 +489,97 @@ mod tests {
         assert_eq!(second.owner, first.owner);
         assert_eq!(second.failed_worker, None);
         assert_eq!(second.result, 5);
+    }
+    #[test]
+    fn step_result_msgpack_is_named_binary_and_roundtrips() {
+        let step = Step {
+            owner: Owner {
+                group: 1,
+                worker: 2,
+                generation: 3,
+            },
+            tick: 4,
+            sequence: 5,
+            state: 6u32,
+            input: 7u32,
+        };
+        let bytes = encode_named(&step).unwrap();
+        // Named MessagePack map, not JSON text.
+        assert_ne!(bytes.first().copied(), Some(b'{'));
+        assert!(bytes.windows(5).any(|w| w == b"owner"));
+        assert!(bytes.windows(5).any(|w| w == b"input"));
+        let back: Step<u32, u32> = decode_exact(&bytes).unwrap();
+        assert_eq!(back, step);
+
+        let reply = ResultFrame {
+            owner: step.owner,
+            tick: step.tick,
+            sequence: step.sequence,
+            state: 13u32,
+            result: 42u32,
+        };
+        let reply_bytes = encode_named(&reply).unwrap();
+        assert!(reply_bytes.windows(6).any(|w| w == b"result"));
+        let decoded: ResultFrame<u32, u32> = decode_exact(&reply_bytes).unwrap();
+        assert_eq!(decoded, reply);
+    }
+    #[test]
+    fn step_decode_skips_unknown_fields_rejects_trailing_and_maxima() {
+        #[derive(Serialize)]
+        struct StepExtra {
+            owner: Owner,
+            tick: u64,
+            sequence: u64,
+            state: u32,
+            input: u32,
+            skip_me: u8,
+        }
+        let owner = Owner {
+            group: 9,
+            worker: 0,
+            generation: 1,
+        };
+        let wired = encode_named(&StepExtra {
+            owner,
+            tick: 1,
+            sequence: 1,
+            state: 2,
+            input: 3,
+            skip_me: 99,
+        })
+        .unwrap();
+        let step: Step<u32, u32> = decode_exact(&wired).unwrap();
+        assert_eq!(
+            step,
+            Step {
+                owner,
+                tick: 1,
+                sequence: 1,
+                state: 2,
+                input: 3,
+            }
+        );
+
+        let mut trailing = encode_named(&Step {
+            owner,
+            tick: 1,
+            sequence: 1,
+            state: 0u32,
+            input: 0u32,
+        })
+        .unwrap();
+        trailing.push(0xc0);
+        assert!(decode_exact::<Step<u32, u32>>(&trailing).is_err());
+
+        assert!(decode_exact::<Step<u32, u32>>(br#"{"tick":1}"#).is_err());
+        assert!(length(MAX).is_ok());
+        assert!(length(MAX + 1).is_err());
+        assert!(decode_exact::<u32>(&vec![0u8; MAX + 1]).is_err());
+
+        // Depth past MAX_IPC_DEPTH must fail before accepting a value.
+        let mut deep = Vec::new();
+        deep.extend(std::iter::repeat_n(0x91u8, MAX_IPC_DEPTH + 2));
+        deep.push(0x00);
+        assert!(decode_exact::<serde_json::Value>(&deep).is_err());
     }
 }
