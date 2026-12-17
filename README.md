@@ -6,6 +6,7 @@ admission policy and release schedule. No renderer or account provider is requir
 
 | Package | Purpose |
 | --- | --- |
+| motion | Optional no_std + alloc crate with a bounded prediction journal and a packed pose delta codec |
 | server | Room loading, membership transfers, movement budgets, visibility, compact pose replication, scheduling, metrics and bounded snapshot writes |
 | wasm-host | Optional Wasmtime component host for isolated rules |
 | sdk/rust | Rules ABI, turn and round helpers, timers, teams and deterministic randomness |
@@ -17,6 +18,12 @@ Use the Git revision for Cargo packages and the same commit archive for JavaScri
 Browser imports are @mauri-labs/multiplayer-sdk/match and /local.
 See the [wire contract](docs/wire.md). Native applications can use arena-wire
 with their own socket. World-specific messages remain application contracts.
+
+The motion journal reports overflow before overwriting unacknowledged input.
+Hosts own the resync policy. The pose codec takes quantized positions, a roster
+and a baseline. It can address changed slots by list, bitmap or full roster.
+Using the journal alone does not change the packet format. For server delivery,
+pass structured values directly to the writer to avoid intermediate JSON text.
 
 A fixed match assigns seats up front. Dynamic rooms use Rooms::load to serialize
 initialization per key and Rooms::unload to release idle instances without

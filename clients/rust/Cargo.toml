@@ -13,4 +13,4 @@ serde_json = "1"
 arena-wire = { path = "../../sdk/wire", optional = true }
 
 [dev-dependencies]
-engine-core = { git = "https://github.com/mauri-labs/engine.git", rev = "3b45d6b91564400393374d2cf6617f10aced28b6", default-features = false }
+engine-core = { git = "https://github.com/mauri-labs/engine.git", rev = "4e64ef41669f0d35c063c43bd3b765142443d98e", default-features = false }

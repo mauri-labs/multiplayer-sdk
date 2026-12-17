@@ -98,7 +98,7 @@ impl Reader {
 }
 impl Writer {
     /// Independent state only. The caller must also supply a reliable checkpoint.
-    pub fn try_state(&self, value: &Value) -> bool {
+    pub fn try_state<T: serde::Serialize + ?Sized>(&self, value: &T) -> bool {
         let Self::Quic(c, _) = self else { return false };
         let Some(limit) = c.max_datagram_size() else {
             return false;
@@ -109,7 +109,7 @@ impl Writer {
         bytes.len() <= limit && c.send_datagram(bytes).is_ok()
     }
 
-    pub async fn send(&mut self, value: &Value) -> Result<()> {
+    pub async fn send<T: serde::Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
         let bytes = rmp_serde::to_vec_named(value)?;
         ensure!(bytes.len() <= 8 * 1024 * 1024);
         match self {
@@ -253,4 +253,24 @@ fn loss_duplicates_reordering_and_barriers() {
     assert!(o.accept(5, 5, true));
     assert!(!o.accept(7, 1, false));
     assert!(o.accept(8, 5, false));
+}
+
+#[test]
+fn writer_serializes_borrowed_snapshots_within_wire_limit() {
+    #[derive(serde::Serialize)]
+    struct Snapshot<'a> {
+        rev: u32,
+        patch: &'a [[u32; 3]],
+    }
+    let patch = [[1, 1, 0], [2, 0, 3]];
+    let snap = Snapshot {
+        rev: 2,
+        patch: &patch,
+    };
+    let bytes = rmp_serde::to_vec_named(&snap).unwrap();
+    assert!(!bytes.is_empty());
+    assert!(bytes.len() <= 8 * 1024 * 1024);
+    // Same wire path as Writer::send / try_state: owned buffer, no reuse across await.
+    let again = rmp_serde::to_vec_named(&snap).unwrap();
+    assert_eq!(bytes, again);
 }

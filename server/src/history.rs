@@ -1,6 +1,11 @@
 //! Bounded undo entries for room snapshots. Hard-capped at 64.
-use serde::{Deserialize, Serialize};
+use serde::{
+    de::{Deserialize, Deserializer, SeqAccess, Visitor},
+    Serialize,
+};
 use std::collections::VecDeque;
+use std::fmt;
+use std::marker::PhantomData;
 
 const MAX: usize = 64;
 
@@ -11,21 +16,53 @@ pub struct History<T> {
 }
 
 impl<'de, T: Deserialize<'de>> Deserialize<'de> for History<T> {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
         struct Raw<T> {
             limit: usize,
-            entries: VecDeque<T>,
+            entries: BoundedEntries<T>,
         }
-        let mut raw = Raw::deserialize(deserializer)?;
+
+        let raw = Raw::deserialize(deserializer)?;
         let limit = raw.limit.min(MAX);
-        while raw.entries.len() > limit {
-            raw.entries.pop_front();
+        let mut entries = raw.entries.0;
+        while entries.len() > limit {
+            entries.pop_front();
         }
-        Ok(Self {
-            limit,
-            entries: raw.entries,
-        })
+        entries.shrink_to_fit();
+        Ok(Self { limit, entries })
+    }
+}
+
+/// Retains only the last `MAX` elements while streaming a sequence.
+struct BoundedEntries<T>(VecDeque<T>);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for BoundedEntries<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct BoundedEntriesVisitor<T>(PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for BoundedEntriesVisitor<T> {
+            type Value = BoundedEntries<T>;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("History entries")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                // Never trust size_hint — a hostile hint must not allocate unbounded.
+                // Grow lazily; hard-cap at MAX without eagerly reserving MAX slots.
+                let mut entries = VecDeque::new();
+                while let Some(item) = seq.next_element()? {
+                    if entries.len() >= MAX {
+                        entries.pop_front();
+                    }
+                    entries.push_back(item);
+                }
+                Ok(BoundedEntries(entries))
+            }
+        }
+
+        deserializer.deserialize_seq(BoundedEntriesVisitor(PhantomData))
     }
 }
 
@@ -108,5 +145,65 @@ mod tests {
         let round: History<u8> =
             serde_json::from_str(&serde_json::to_string(&History::<u8>::new(2)).unwrap()).unwrap();
         assert!(round.is_empty());
+    }
+
+    #[test]
+    fn deserialize_limit_zero_discards_entries() {
+        let h: History<u8> = serde_json::from_str(r#"{"limit":0,"entries":[1,2,3]}"#).unwrap();
+        assert!(h.is_empty());
+        let mut h = History::new(0);
+        h.push(9);
+        assert!(h.is_empty());
+    }
+
+    #[test]
+    fn deserialize_inverted_key_order_keeps_last_within_limit() {
+        let mut h: History<u8> =
+            serde_json::from_str(r#"{"entries":[1,2,3,4,5],"limit":2}"#).unwrap();
+        assert_eq!(h.len(), 2);
+        assert_eq!(h.pop(), Some(5));
+        assert_eq!(h.pop(), Some(4));
+        assert_eq!(h.pop(), None);
+        let h: History<u8> =
+            serde_json::from_str(r#"{"entries":[9,8,7],"limit":0}"#).unwrap();
+        assert!(h.is_empty());
+    }
+
+    #[test]
+    fn deserialize_huge_sequence_retains_last_max() {
+        let mut body = String::from(r#"{"limit":200,"entries":["#);
+        for i in 0..10_000 {
+            if i > 0 {
+                body.push(',');
+            }
+            body.push_str(&i.to_string());
+        }
+        body.push_str("]}");
+        let mut h: History<u32> = serde_json::from_str(&body).unwrap();
+        assert_eq!(h.len(), 64);
+        assert_eq!(h.pop(), Some(9999));
+        assert_eq!(h.pop(), Some(9998));
+        while h.len() > 1 {
+            h.pop();
+        }
+        assert_eq!(h.pop(), Some(9936));
+    }
+
+    #[test]
+    fn deserialize_sequence_struct_positional() {
+        let mut h: History<u8> = serde_json::from_str(r#"[2,[1,2,3,4]]"#).unwrap();
+        assert_eq!(h.len(), 2);
+        assert_eq!(h.pop(), Some(4));
+        assert_eq!(h.pop(), Some(3));
+        assert_eq!(h.pop(), None);
+    }
+
+    #[test]
+    fn deserialize_ignores_unknown_fields() {
+        let mut h: History<u8> =
+            serde_json::from_str(r#"{"limit":2,"extra":true,"entries":[9,8,7]}"#).unwrap();
+        assert_eq!(h.len(), 2);
+        assert_eq!(h.pop(), Some(7));
+        assert_eq!(h.pop(), Some(8));
     }
 }

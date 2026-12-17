@@ -1,9 +1,30 @@
 //! Per-recipient deltas for ordered JSON rows on a reliable socket.
 //! Filter private fields and audience BEFORE encoding. Drop on failed writes.
 use base64::{engine::general_purpose::STANDARD, Engine};
+use serde::Serialize;
 use serde_json::{json, Value};
 
+use std::io::Write;
 use std::sync::Arc;
+
+/// Count compact JSON bytes without allocating the serialized string.
+struct ByteCount(usize);
+impl Write for ByteCount {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+fn json_len(value: &impl Serialize) -> usize {
+    let mut n = ByteCount(0);
+    match serde_json::to_writer(&mut n, value) {
+        Ok(()) => n.0,
+        Err(_) => usize::MAX,
+    }
+}
 /// Immutable shared fields avoid copying unchanged strings and structured
 /// metadata into every observer baseline. Authorization remains per recipient.
 #[derive(Clone, Debug)]
@@ -19,12 +40,22 @@ pub struct RecentVectors<const N: usize> {
 }
 impl<const N: usize> RecentVectors<N> {
     pub fn record(&mut self, vector: [f32; N], limit: usize) {
-        let bits = vector.map(f32::to_bits);
-        if self.entries.front().is_none_or(|e| e.0 != bits) {
-            self.entries
-                .push_front((bits, Field::shared(json!(vector.as_slice()))));
+        if limit == 0 {
+            self.entries.clear();
+            return;
         }
-        self.entries.truncate(limit);
+        let bits = vector.map(f32::to_bits);
+        if self.entries.front().is_some_and(|e| e.0 == bits) {
+            // Duplicate current sample: keep identity, still honor a smaller limit.
+            self.entries.truncate(limit);
+            return;
+        }
+        // Evict before push so the ring never transiently exceeds `limit`.
+        if self.entries.len() >= limit {
+            self.entries.truncate(limit - 1);
+        }
+        self.entries
+            .push_front((bits, Field::shared(json!(vector.as_slice()))));
     }
     /// Match a retained observation without allocating or incrementing a
     /// reference count. Evicted samples conservatively require reconstruction.
@@ -55,6 +86,38 @@ fn recent_vectors_share_exact_samples_and_rebuild_evictions() {
     );
     cache.record([5., 6.], 2);
     assert_eq!(old, cache.field([1., 2.]));
+}
+#[test]
+fn recent_vectors_evicts_before_push_zero_and_shrink() {
+    let mut cache = RecentVectors::default();
+    // Zero limit must not retain or allocate a shared sample.
+    cache.record([1., 2.], 0);
+    assert!(!cache.matches([1., 2.], &Field::Owned(json!([1., 2.]))));
+    assert!(matches!(cache.field([1., 2.]), Field::Owned(_)));
+
+    cache.record([1., 2.], 2);
+    let first = cache.field([1., 2.]);
+    // Duplicate current sample keeps the same Shared identity.
+    cache.record([1., 2.], 2);
+    assert!(
+        matches!((&first, cache.field([1., 2.])), (Field::Shared(a), Field::Shared(b)) if Arc::ptr_eq(a, &b))
+    );
+    assert!(cache.matches([1., 2.], &first));
+
+    cache.record([3., 4.], 2);
+    cache.record([5., 6.], 2);
+    // After eviction, value equality holds but shared match does not.
+    assert_eq!(first, cache.field([1., 2.]));
+    assert!(!cache.matches([1., 2.], &first));
+
+    // Shrinking limit keeps only the newest entry.
+    let mid = cache.field([5., 6.]);
+    cache.record([7., 8.], 1);
+    assert!(cache.matches([7., 8.], &cache.field([7., 8.])));
+    assert!(!cache.matches([5., 6.], &mid));
+
+    cache.record([9., 10.], 0);
+    assert!(!cache.matches([9., 10.], &Field::Owned(json!([9., 10.]))));
 }
 impl Field {
     pub fn shared(value: Value) -> Self {
@@ -221,6 +284,15 @@ impl<F> RowStream<F> {
                 }
             }
         }
+        // Sparse never coincides with revision reset; all-empty means no edits.
+        if sparse && rows.iter().all(Vec::is_empty) {
+            let revision = self.revision.wrapping_add(1);
+            for (new, old) in rows.iter_mut().zip(&mut self.rows) {
+                std::mem::swap(new, old);
+            }
+            let previous = std::mem::replace(self, Self { rows, revision });
+            return Ok((json!({"rev":revision,"patch":[]}), previous));
+        }
         // Equal ID columns inherit the validated baseline's uniqueness.
         let changed = !sparse
             && (rows.len() != self.rows.len()
@@ -336,11 +408,19 @@ impl<F> RowStream<F> {
             if changed {
                 packet["remove"] = json!(removed);
                 packet["insert"] = json!(added);
-                // Compare both encodings only after a large departure.
+                // Compare encodings by counting bytes; materialize full only if smaller.
                 if removed.len() > rows.len() {
-                    let full = json!({"rev":revision,"rows":rows});
-                    if full.to_string().len() < packet.to_string().len() {
-                        packet = full
+                    #[derive(Serialize)]
+                    struct Full<'a, C: Serialize> {
+                        rev: u32,
+                        rows: &'a [Vec<C>],
+                    }
+                    let full = Full {
+                        rev: revision,
+                        rows: &rows,
+                    };
+                    if json_len(&full) < json_len(&packet) {
+                        packet = json!({"rev":revision,"rows":rows});
                     }
                 }
             }
@@ -499,6 +579,50 @@ mod tests {
         assert_eq!(
             stream.encode(rows.clone()).unwrap(),
             json!({"rev":0,"rows":rows})
+        );
+    }
+    #[test]
+    fn sparse_churn_skips_unchanged_slots_and_marks_rollback() {
+        let mut s = RowStream::default();
+        let initial: Vec<_> = (0..48).map(|i| vec![json!(i), json!(i * 3)]).collect();
+        s.encode(initial).unwrap();
+        let mut sparse: Vec<_> = (0..48).map(|_| Vec::new()).collect();
+        sparse[2] = vec![json!(2), json!(99)];
+        sparse[40] = vec![json!(40), json!(7)];
+        let (packet, previous) = s.encode_snapshot(sparse, None, true).unwrap();
+        assert_eq!(
+            packet,
+            json!({"rev":2,"patch":[[2,1,99],[40,1,7]]})
+        );
+        assert_eq!(previous.rows.iter().filter(|r| r.is_empty()).count(), 46);
+        assert_eq!(previous.rows[2], vec![json!(2), json!(6)]);
+        assert_eq!(s.rows[2][1], json!(99));
+        assert_eq!(s.rows[0][1], json!(0));
+        let idle: Vec<_> = (0..48).map(|_| Vec::new()).collect();
+        let (quiet, roll) = s.encode_snapshot(idle, None, true).unwrap();
+        assert_eq!(quiet, json!({"rev":3,"patch":[]}));
+        assert!(roll.rows.iter().all(Vec::is_empty));
+        assert_eq!(s.rows[40][1], json!(7));
+    }
+    #[test]
+    fn large_membership_churn_picks_smaller_full_or_patch() {
+        let mut s = RowStream::default();
+        let many: Vec<_> = (0..30)
+            .map(|i| vec![json!(i), json!("payload".repeat(4))])
+            .collect();
+        s.encode(many).unwrap();
+        let few = vec![vec![json!(0), json!("payload".repeat(4))]];
+        let packet = s.encode(few.clone()).unwrap();
+        assert_eq!(packet, json!({"rev":2,"rows":few}));
+
+        let mut s = RowStream::default();
+        let rows: Vec<_> = (0..6).map(|i| vec![json!(i), json!(0)]).collect();
+        s.encode(rows).unwrap();
+        let kept: Vec<_> = (0..5).map(|i| vec![json!(i), json!(0)]).collect();
+        let packet = s.encode(kept).unwrap();
+        assert_eq!(
+            packet,
+            json!({"rev":2,"remove":[5],"insert":[],"patch":[]})
         );
     }
 }

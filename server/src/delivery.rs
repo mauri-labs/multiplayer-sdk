@@ -76,7 +76,7 @@ impl Publication<'_> {
         self.rows.push(fields);
     }
 
-    pub async fn encode(self, column: usize) -> Result<String, &'static str> {
+    pub async fn encode(self, column: usize) -> Result<Value, &'static str> {
         let rows = self.rows.finish();
         if !self.reuse {
             return self.delivery.encode_fields(self.pool, rows, column).await;
@@ -87,7 +87,7 @@ impl Publication<'_> {
             .encode_snapshot(rows, Some(column), true)?;
         self.delivery.previous = old;
         self.delivery.remote = false;
-        Ok(packet.to_string())
+        Ok(packet)
     }
 }
 
@@ -167,7 +167,7 @@ impl Delivery {
         pool: &Pool,
         rows: Rows,
         column: usize,
-    ) -> Result<String, &'static str> {
+    ) -> Result<Value, &'static str> {
         self.encode_fields(
             pool,
             rows.into_iter()
@@ -183,7 +183,7 @@ impl Delivery {
         pool: &Pool,
         rows: Vec<Vec<Field>>,
         column: usize,
-    ) -> Result<String, &'static str> {
+    ) -> Result<Value, &'static str> {
         if pool.count() > 0 && self.retry.is_none_or(|t| Instant::now() >= t) {
             if self.id == 0 {
                 self.id = NEXT
@@ -201,15 +201,17 @@ impl Delivery {
                 &rows,
             )?;
             if let Ok(bytes) = pool.exchange_timed(lane, &request, &ends).await {
-                if let Ok(packet) = String::from_utf8(bytes) {
+                // Empty reply installs a checkpoint after a cache miss.
+                // Bridge this frame locally against the actual socket baseline.
+                if bytes.is_empty() {
                     self.remote = true;
-                    // Empty reply installs a checkpoint after a cache miss.
-                    // Bridge this frame locally against the actual socket baseline.
-                    if packet.is_empty() {
-                        let (packet, old) = self.local.encode_inner(rows, Some(column))?;
-                        self.previous = old;
-                        return Ok(packet.to_string());
-                    }
+                    let (packet, old) = self.local.encode_inner(rows, Some(column))?;
+                    self.previous = old;
+                    return Ok(packet);
+                }
+                // Parse once; malformed replies must not advance this delivery.
+                if let Ok(packet) = serde_json::from_slice(&bytes) {
+                    self.remote = true;
                     let revision = self.local.revision.wrapping_add(1);
                     self.previous =
                         std::mem::replace(&mut self.local, RowStream { revision, rows });
@@ -225,7 +227,7 @@ impl Delivery {
         self.remote = false;
         let (packet, old) = self.local.encode_inner(rows, Some(column))?;
         self.previous = old;
-        Ok(packet.to_string())
+        Ok(packet)
     }
 }
 #[derive(Default)]
@@ -422,7 +424,7 @@ async fn retained_publications_preserve_rollback_revocation_and_membership() {
     assert!(p.retain_if(1, |r| r[1].value() == "first"));
     assert!(!p.retain_if(2, |r| r[1].value().is_null()));
     p.push(row(2, Value::Null));
-    let packet: Value = serde_json::from_str(&p.encode(1).await.unwrap()).unwrap();
+    let packet = p.encode(1).await.unwrap();
     assert_eq!(packet, serde_json::json!({"rev":2,"patch":[[1,1,null]]}));
     assert_eq!(ptr, d.local.rows[0].as_ptr());
     assert!(matches!(d.publish_on(&handle, async { Some(WriteOutcome::Withheld(8)) }).await, Some(WriteOutcome::Withheld(8))));
@@ -430,20 +432,20 @@ async fn retained_publications_preserve_rollback_revocation_and_membership() {
     assert_eq!(d.local.rows[1][1].value(), "private");
     let mut p = d.publication(&pool, 1);
     assert!(p.retain_if(1, |_| true));
-    let packet: Value = serde_json::from_str(&p.encode(1).await.unwrap()).unwrap();
+    let packet = p.encode(1).await.unwrap();
     assert_eq!(packet["rev"], 2);
     assert_eq!(packet["remove"], serde_json::json!([1]));
     d.commit();
     let mut p = d.publication(&pool, 1);
     assert!(!p.retain_if(2, |_| panic!("wrong identity")));
     assert!(p.retain_if(1, |_| true));
-    let packet: Value = serde_json::from_str(&p.encode(1).await.unwrap()).unwrap();
+    let packet = p.encode(1).await.unwrap();
     assert_eq!(packet["patch"], serde_json::json!([]));
     d.commit();
     d.local.revision = u32::MAX;
     let mut p = d.publication(&pool, 1);
     assert!(p.retain_if(1, |_| true));
-    let packet: Value = serde_json::from_str(&p.encode(1).await.unwrap()).unwrap();
+    let packet = p.encode(1).await.unwrap();
     assert_eq!(packet["rows"], serde_json::json!([[1, "first"]]));
 }
 
