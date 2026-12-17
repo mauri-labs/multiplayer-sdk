@@ -4,6 +4,13 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
+const FLAG_CONTACT: u8 = 1 << 0;
+const FLAG_SUPPORTED: u8 = 1 << 1;
+const FLAG_SLEEPING: u8 = 1 << 2;
+const FLAG_OWNER: u8 = 1 << 3;
+const FLAG_LINEAR: u8 = 1 << 4;
+const FLAG_ANGULAR: u8 = 1 << 5;
+
 #[derive(Debug, PartialEq, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BodyState {
@@ -27,6 +34,17 @@ pub struct BodyFrame {
     pub time_ms: u64,
     pub bodies: Vec<BodyState>,
 }
+
+/// Little-endian absolute body frame bytes for the shared wire layout.
+#[derive(Debug, Clone)]
+pub struct PackedBodyFrame(Vec<u8>);
+
+impl Serialize for PackedBodyFrame {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(&self.0)
+    }
+}
+
 impl BodyFrame {
     /// Validate before replacing the recipient's baseline. IDs are scoped to a space.
     pub fn validate(&self, generation: u32, limit: usize) -> Result<()> {
@@ -52,6 +70,67 @@ impl BodyFrame {
         }
         Ok(())
     }
+
+    /// Pack a validated absolute snapshot. Omitted velocity vectors mean zero.
+    pub fn pack(&self, limit: usize) -> Result<PackedBodyFrame> {
+        self.validate(self.generation, limit)?;
+        let count: u16 = self
+            .bodies
+            .len()
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("body budget"))?;
+        let mut out = Vec::with_capacity(26 + self.bodies.len() * 61);
+        out.extend_from_slice(&self.generation.to_le_bytes());
+        out.extend_from_slice(&self.sequence.to_le_bytes());
+        out.extend_from_slice(&self.tick.to_le_bytes());
+        out.extend_from_slice(&self.time_ms.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        for b in &self.bodies {
+            let linear = b.linear_velocity != [0., 0., 0.];
+            let angular = b.angular_velocity != [0., 0., 0.];
+            let mut flags = 0u8;
+            if b.contact {
+                flags |= FLAG_CONTACT;
+            }
+            if b.supported {
+                flags |= FLAG_SUPPORTED;
+            }
+            if b.sleeping {
+                flags |= FLAG_SLEEPING;
+            }
+            if b.owner.is_some() {
+                flags |= FLAG_OWNER;
+            }
+            if linear {
+                flags |= FLAG_LINEAR;
+            }
+            if angular {
+                flags |= FLAG_ANGULAR;
+            }
+            out.extend_from_slice(&b.id.to_le_bytes());
+            out.push(flags);
+            if let Some(owner) = b.owner {
+                out.extend_from_slice(&owner.to_le_bytes());
+            }
+            for v in b.position {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            for v in b.rotation {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            if linear {
+                for v in b.linear_velocity {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            if angular {
+                for v in b.angular_velocity {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+        }
+        Ok(PackedBodyFrame(out))
+    }
 }
 
 #[cfg(test)]
@@ -69,5 +148,80 @@ mod tests {
         frame.bodies.pop();
         frame.bodies[0].rotation = [0.; 4];
         assert!(frame.validate(1, 1).is_err());
+    }
+
+    #[test]
+    fn packed_exact_bytes_shared_fixture() {
+        let frame: BodyFrame =
+            serde_json::from_str(include_str!("../../sdk/browser/body-frame.json")).unwrap();
+        let packed = frame.pack(1).unwrap();
+        let mut expect = Vec::new();
+        expect.extend_from_slice(&1u32.to_le_bytes());
+        expect.extend_from_slice(&1u32.to_le_bytes());
+        expect.extend_from_slice(&60u64.to_le_bytes());
+        expect.extend_from_slice(&1000u64.to_le_bytes());
+        expect.extend_from_slice(&1u16.to_le_bytes());
+        expect.extend_from_slice(&42u32.to_le_bytes());
+        expect.push(FLAG_SUPPORTED | FLAG_LINEAR | FLAG_ANGULAR);
+        for v in [1f32, 2., 3.] {
+            expect.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [0f32, 0., 0., 1.] {
+            expect.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [1f32, 0., 0.] {
+            expect.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [0f32, 1., 0.] {
+            expect.extend_from_slice(&v.to_le_bytes());
+        }
+        assert_eq!(packed.0, expect);
+    }
+
+    #[test]
+    fn packed_omits_zero_vectors_and_includes_owner() {
+        let frame = BodyFrame {
+            generation: 2,
+            sequence: 3,
+            tick: 4,
+            time_ms: 5,
+            bodies: vec![BodyState {
+                id: 7,
+                owner: Some(9),
+                contact: true,
+                supported: false,
+                sleeping: true,
+                position: [0., 1., 0.],
+                rotation: [0., 0., 0., 1.],
+                linear_velocity: [0., 0., 0.],
+                angular_velocity: [0., 0., 0.],
+            }],
+        };
+        let packed = frame.pack(1).unwrap();
+        let mut expect = Vec::new();
+        expect.extend_from_slice(&2u32.to_le_bytes());
+        expect.extend_from_slice(&3u32.to_le_bytes());
+        expect.extend_from_slice(&4u64.to_le_bytes());
+        expect.extend_from_slice(&5u64.to_le_bytes());
+        expect.extend_from_slice(&1u16.to_le_bytes());
+        expect.extend_from_slice(&7u32.to_le_bytes());
+        expect.push(FLAG_CONTACT | FLAG_SLEEPING | FLAG_OWNER);
+        expect.extend_from_slice(&9u32.to_le_bytes());
+        for v in [0f32, 1., 0.] {
+            expect.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [0f32, 0., 0., 1.] {
+            expect.extend_from_slice(&v.to_le_bytes());
+        }
+        assert_eq!(packed.0, expect);
+    }
+
+    #[test]
+    fn pack_uses_validate() {
+        let mut frame: BodyFrame =
+            serde_json::from_str(include_str!("../../sdk/browser/body-frame.json")).unwrap();
+        assert!(frame.pack(0).is_err());
+        frame.bodies[0].rotation = [0.; 4];
+        assert!(frame.pack(1).is_err());
     }
 }

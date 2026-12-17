@@ -503,7 +503,10 @@ mod tests {
                 Some(decode_reply(&reply).unwrap())
             }
         };
-        assert_eq!(send(1, 1, "private", 1000).unwrap()["rows"][0][1], "private");
+        assert_eq!(
+            send(1, 1, "private", 1000).unwrap()["rows"][0][1],
+            "private"
+        );
         assert_eq!(send(2, 1, "public", 1000).unwrap()["rows"][0][1], "public");
         assert_eq!(
             send(1, 2, "private", 1000).unwrap()["patch"],
@@ -582,15 +585,9 @@ mod tests {
         assert!(cache.reply(br#"[1,1,0,false,1,[]]"#, 1000).is_err());
         let short_tuple = rmp_serde::to_vec(&(1u64, 1u64, 0u32, false, 1usize)).unwrap();
         assert!(cache.reply(&short_tuple, 1000).is_err());
-        let mut trailing_req = rmp_serde::to_vec(&(
-            1u64,
-            1u64,
-            0u32,
-            false,
-            1usize,
-            Vec::<Vec<Value>>::new(),
-        ))
-        .unwrap();
+        let mut trailing_req =
+            rmp_serde::to_vec(&(1u64, 1u64, 0u32, false, 1usize, Vec::<Vec<Value>>::new()))
+                .unwrap();
         trailing_req.push(0x00);
         assert!(cache.reply(&trailing_req, 1000).is_err());
         let mut deep_req = rmp_serde::to_vec(&(1u64, 1u64, 0u32, false, 1usize)).unwrap();
@@ -606,10 +603,14 @@ mod tests {
         // missing/invalid rev, embedded vectors key, non-bin vector payload, empty bin, depth.
         assert!(decode_reply(b"").is_err());
         assert!(decode_reply(br#"{"rev":1,"rows":[]}"#).is_err());
-        assert!(decode_reply(&rmp_serde::to_vec(&(serde_json::json!({"rev":1}),)).unwrap()).is_err());
-        let mut trailing_rep =
-            rmp_serde::to_vec(&(serde_json::json!({"rev":1,"patch":[]}), None::<(usize, Vec<u8>)>))
-                .unwrap();
+        assert!(
+            decode_reply(&rmp_serde::to_vec(&(serde_json::json!({"rev":1}),)).unwrap()).is_err()
+        );
+        let mut trailing_rep = rmp_serde::to_vec(&(
+            serde_json::json!({"rev":1,"patch":[]}),
+            None::<(usize, Vec<u8>)>,
+        ))
+        .unwrap();
         trailing_rep.push(0xc0);
         assert!(decode_reply(&trailing_rep).is_err());
         assert!(
@@ -705,7 +706,12 @@ async fn publication_cancellation_drops_waiting_transport() {
         }) => panic!("unexpected publication"),
         _ = ready => {}
     }
-    assert!(tokio::time::timeout(Duration::from_secs(1), closed).await.unwrap().is_err());
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), closed)
+            .await
+            .unwrap()
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -718,10 +724,14 @@ async fn retained_publications_preserve_rollback_revocation_and_membership() {
     p.push(row(2, "private".into()));
     p.encode(1).await.unwrap();
     let handle = tokio::runtime::Handle::current();
-    assert!(matches!(d.publish_on(&handle, async { Some(WriteOutcome::Sent(7)) }).await, Some(WriteOutcome::Sent(7))));
+    assert!(matches!(
+        d.publish_on(&handle, async { Some(WriteOutcome::Sent(7)) })
+            .await,
+        Some(WriteOutcome::Sent(7))
+    ));
     let ptr = d.local.rows[0].as_ptr();
     let mut p = d.publication(&pool, 2);
-    assert!(p.retain_if(1, |r| r[1].value() == "first"));
+    assert!(p.retain_if(1, |r| r[1].value().as_ref() == "first"));
     assert!(!p.retain_if(2, |r| r[1].value().is_null()));
     p.push(row(2, Value::Null));
     let packet = p.encode(1).await.unwrap();
@@ -733,9 +743,13 @@ async fn retained_publications_preserve_rollback_revocation_and_membership() {
         }
     );
     assert_eq!(ptr, d.local.rows[0].as_ptr());
-    assert!(matches!(d.publish_on(&handle, async { Some(WriteOutcome::Withheld(8)) }).await, Some(WriteOutcome::Withheld(8))));
+    assert!(matches!(
+        d.publish_on(&handle, async { Some(WriteOutcome::Withheld(8)) })
+            .await,
+        Some(WriteOutcome::Withheld(8))
+    ));
     assert_eq!(ptr, d.local.rows[0].as_ptr());
-    assert_eq!(d.local.rows[1][1].value(), "private");
+    assert_eq!(d.local.rows[1][1].value().as_ref(), "private");
     let mut p = d.publication(&pool, 1);
     assert!(p.retain_if(1, |_| true));
     let packet = p.encode(1).await.unwrap();
@@ -822,7 +836,9 @@ impl<T: Send + 'static> OrderedSlot<T> {
     /// Cancellation safe in select. Dropping the slot aborts unfinished work.
     /// None is terminal: the caller must close the session.
     pub async fn finish(&mut self) -> Option<()> {
-        let Self::Running(jobs) = self else { return Some(()) };
+        let Self::Running(jobs) = self else {
+            return Some(());
+        };
         let value = jobs.join_next().await?.ok()??;
         *self = Self::Ready(value);
         Some(())
@@ -858,7 +874,12 @@ async fn ordered_slot_aborts_on_disconnect_and_propagates_failure() {
         Some(tx)
     });
     drop(slot);
-    assert!(tokio::time::timeout(Duration::from_secs(1), rx).await.unwrap().is_err());
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), rx)
+            .await
+            .unwrap()
+            .is_err()
+    );
     let mut failed = OrderedSlot::<()>::start(&handle, async { None });
     assert_eq!(failed.finish().await, None);
 }
@@ -885,9 +906,10 @@ impl CaptureQueue {
     pub fn request(&self, request: &mut CaptureRequest) {
         request.0.get_or_insert_with(|| {
             let pool = self.0.clone();
-            let wait: Reservation = Box::pin(async move {
-                pool.acquire_owned().await.expect("private pool stays open")
-            });
+            let wait: Reservation =
+                Box::pin(
+                    async move { pool.acquire_owned().await.expect("private pool stays open") },
+                );
             (Instant::now(), wait)
         });
     }
@@ -905,6 +927,76 @@ impl CaptureRequest {
         self.0 = None;
         (permit, elapsed)
     }
+}
+
+#[test]
+fn typed_signal_pair_window_match_remote_worker_and_named_msgpack() {
+    use crate::presence::Signal;
+    let signal = Field::signal(Some(Signal(3, "wave".into(), 7)));
+    let pair = Field::pair_window(Some((40, 80, [1., 0., 0., 0., 1., 0.])));
+    let owned_signal = Field::Owned(serde_json::json!([3, "wave", 7]));
+    let owned_pair = Field::Owned(serde_json::json!([40, 80, [1., 0., 0., 0., 1., 0.]]));
+    assert_eq!(
+        rmp_serde::to_vec_named(&signal).unwrap(),
+        rmp_serde::to_vec_named(&owned_signal).unwrap()
+    );
+    assert_eq!(
+        rmp_serde::to_vec_named(&pair).unwrap(),
+        rmp_serde::to_vec_named(&owned_pair).unwrap()
+    );
+
+    let typed_rows = vec![vec![
+        Field::Owned(1u32.into()),
+        Field::shared(serde_json::json!([0.0, 1.0, -2.0])),
+        signal.clone(),
+        pair.clone(),
+    ]];
+    let value_rows = vec![vec![
+        Field::Owned(1u32.into()),
+        Field::shared(serde_json::json!([0.0, 1.0, -2.0])),
+        owned_signal,
+        owned_pair,
+    ]];
+
+    let mut local = RowStream::<Field>::default();
+    let mut cache = Cache::default();
+    let (raw, ends) = request(3, 1, 0, false, 1, &typed_rows).unwrap();
+    assert!(ends.len() >= 2);
+    let reply = cache.reply(&raw, 1024 * 1024).unwrap();
+    let delegated = decode_reply(&reply).unwrap();
+    let (expected, _) = local.encode_inner(value_rows, Some(1)).unwrap();
+    assert_eq!(delegated, expected);
+
+    // Unchanged typed publication over IPC yields an empty patch.
+    let (raw2, _) = request(3, 2, 1, false, 1, &typed_rows).unwrap();
+    let reply2 = cache.reply(&raw2, 1024 * 1024).unwrap();
+    let quiet = decode_reply(&reply2).unwrap();
+    assert_eq!(quiet.body, serde_json::json!({"rev": 2, "patch": []}));
+    assert_eq!(quiet.vectors, None);
+
+    // Sparse local retain with typed columns matches a full rebuild.
+    let mut sparse_delivery = Delivery::default();
+    let (_, old) = sparse_delivery
+        .local
+        .encode_snapshot(typed_rows.clone(), Some(1), false)
+        .unwrap();
+    sparse_delivery.previous = old;
+    sparse_delivery.commit();
+    let mut reuse = vec![Vec::new()];
+    reuse[0] = vec![
+        Field::Owned(1u32.into()),
+        Field::shared(serde_json::json!([0.5, 1.0, -2.0])),
+        Field::signal(Some(Signal(3, "wave".into(), 7))),
+        Field::pair_window(None),
+    ];
+    let (delta, _) = sparse_delivery
+        .local
+        .encode_snapshot(reuse, Some(1), true)
+        .unwrap();
+    assert_eq!(
+        delta["patch"],
+        serde_json::json!([[0, -1, [0, 0.5], 3, null]])
+    );
 }
 
 #[tokio::test]
@@ -935,7 +1027,9 @@ async fn capture_wait_survives_input_and_coalesces_ticks_in_order() {
     }
     drop(next);
     pool.request(&mut first);
-    let _ = tokio::time::timeout(Duration::from_secs(1), first.ready()).await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(1), first.ready())
+        .await
+        .unwrap();
     tokio::select! {
         biased;
         _ = first.ready() => panic!("duplicate tick"),

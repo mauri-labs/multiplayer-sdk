@@ -1,8 +1,9 @@
 //! Per-recipient deltas for ordered rows on a reliable socket.
 //! Filter private fields and audience BEFORE encoding. Drop on failed writes.
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
+use std::borrow::Cow;
 use std::io::Write;
 use std::sync::Arc;
 
@@ -26,10 +27,14 @@ fn wire_len(value: &impl Serialize) -> usize {
 }
 /// Immutable shared fields avoid copying unchanged strings and structured
 /// metadata into every observer baseline. Authorization remains per recipient.
+/// Typed signal and pair-window variants store wire shapes without building a
+/// `serde_json::Value` until a changed field must enter a `RowPacket` body.
 #[derive(Clone, Debug)]
 pub enum Field {
     Owned(Value),
     Shared(Arc<Value>),
+    Signal(Option<Box<crate::presence::Signal>>),
+    PairWindow(Option<Box<(u64, u64, [f32; 6])>>),
 }
 /// Share exact serialized vectors across recipients sampling the same source
 /// at different times. Eviction only changes allocation, never the value.
@@ -122,34 +127,72 @@ impl Field {
     pub fn shared(value: Value) -> Self {
         Self::Shared(Arc::new(value))
     }
-    pub fn value(&self) -> &Value {
+    /// Wire shape `[seq, code, target]` or `null`. Does not allocate a `Value`.
+    pub fn signal(value: Option<crate::presence::Signal>) -> Self {
+        Self::Signal(value.map(Box::new))
+    }
+    /// Wire shape `[start_ms, end_ms, [f32; 6]]` or `null`. Does not allocate a `Value`.
+    pub fn pair_window(value: Option<(u64, u64, [f32; 6])>) -> Self {
+        Self::PairWindow(value.map(Box::new))
+    }
+    fn null_value() -> &'static Value {
+        static NULL: Value = Value::Null;
+        &NULL
+    }
+    pub fn is_null(&self) -> bool {
         match self {
-            Self::Owned(v) => v,
-            Self::Shared(v) => v,
+            Self::Signal(v) => v.is_none(),
+            Self::PairWindow(v) => v.is_none(),
+            Self::Owned(v) => v.is_null(),
+            Self::Shared(v) => v.is_null(),
+        }
+    }
+    /// Borrowed for `Owned`/`Shared` and typed nulls. Owned only when materializing
+    /// a typed payload for a changed field in a `RowPacket` body.
+    pub fn value(&self) -> Cow<'_, Value> {
+        match self {
+            Self::Owned(v) => Cow::Borrowed(v),
+            Self::Shared(v) => Cow::Borrowed(v),
+            Self::Signal(None) | Self::PairWindow(None) => Cow::Borrowed(Self::null_value()),
+            Self::Signal(Some(sig)) => Cow::Owned(json!([sig.0, sig.1.as_str(), sig.2])),
+            Self::PairWindow(Some(w)) => Cow::Owned(json!([w.0, w.1, w.2.as_slice()])),
         }
     }
 }
 impl PartialEq for Field {
     fn eq(&self, other: &Self) -> bool {
-        matches!((self,other),(Self::Shared(a),Self::Shared(b)) if Arc::ptr_eq(a,b))
-            || self.value() == other.value()
+        match (self, other) {
+            (Self::Shared(a), Self::Shared(b)) if Arc::ptr_eq(a, b) => true,
+            (Self::Signal(a), Self::Signal(b)) => a == b,
+            (Self::PairWindow(a), Self::PairWindow(b)) => a == b,
+            (Self::Owned(a), Self::Owned(b)) => a == b,
+            (Self::Shared(a), Self::Shared(b)) => a.as_ref() == b.as_ref(),
+            _ => self.value() == other.value(),
+        }
     }
 }
 impl serde::Serialize for Field {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        self.value().serialize(s)
+        match self {
+            Self::Owned(v) => v.serialize(s),
+            Self::Shared(v) => v.serialize(s),
+            Self::Signal(None) | Self::PairWindow(None) => s.serialize_none(),
+            Self::Signal(Some(sig)) => sig.serialize(s),
+            // f64 matches `json!([start, end, floats])` / Value float encoding.
+            Self::PairWindow(Some(w)) => (w.0, w.1, w.2.map(f64::from)).serialize(s),
+        }
     }
 }
 pub(crate) trait Column: serde::Serialize + PartialEq {
-    fn json(&self) -> &Value;
+    fn json(&self) -> Cow<'_, Value>;
 }
 impl Column for Value {
-    fn json(&self) -> &Value {
-        self
+    fn json(&self) -> Cow<'_, Value> {
+        Cow::Borrowed(self)
     }
 }
 impl Column for Field {
-    fn json(&self) -> &Value {
+    fn json(&self) -> Cow<'_, Value> {
         self.value()
     }
 }
@@ -245,7 +288,9 @@ impl Serialize for RowPacket {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
         let Some(map) = self.body.as_object() else {
-            return Err(serde::ser::Error::custom("RowPacket body must be an object"));
+            return Err(serde::ser::Error::custom(
+                "RowPacket body must be an object",
+            ));
         };
         let has_vectors = self.vectors.is_some();
         let skip_body_vectors = has_vectors && map.contains_key("vectors");
@@ -415,9 +460,16 @@ impl<F> RowStream<F> {
                     if a == b {
                         continue;
                     }
+                    let a_json = (components == Some(column)).then(|| a.json());
+                    let b_json = b.json();
                     if components == Some(column)
                         && rows.len() >= 8
-                        && vector_delta(a.json(), b.json(), index as u32 - next_slot, &mut vectors)
+                        && vector_delta(
+                            a_json.as_deref().unwrap(),
+                            b_json.as_ref(),
+                            index as u32 - next_slot,
+                            &mut vectors,
+                        )
                     {
                         next_slot = index as u32 + 1;
                         continue;
@@ -426,7 +478,9 @@ impl<F> RowStream<F> {
                         patch.push(Value::from(index))
                     }
                     if components == Some(column) {
-                        if let (Some(x), Some(y)) = (a.json().as_array(), b.json().as_array()) {
+                        if let (Some(x), Some(y)) =
+                            (a_json.as_deref().unwrap().as_array(), b_json.as_array())
+                        {
                             if x.len() == y.len() && x.len() > 2 {
                                 let mut changes =
                                     x.iter().zip(y).enumerate().filter(|(_, (a, b))| a != b);
@@ -441,7 +495,8 @@ impl<F> RowStream<F> {
                         }
                     }
                     patch.push(Value::from(column));
-                    patch.push(b.json().clone());
+                    // Materialize only this changed field into the Value body.
+                    patch.push(b_json.into_owned());
                 }
                 if !patch.is_empty() {
                     patches.push(Value::Array(patch))
@@ -563,7 +618,7 @@ mod tests {
         assert_eq!(decoded.rev, 2);
         assert_eq!(decoded.patch, json!([[3, -1, [1, 0.1]], [4, 2, null]]));
         assert_eq!(decoded.vectors.0, 1);
-        assert_eq!(decoded.vectors.1 .0, expected_vectors);
+        assert_eq!(decoded.vectors.1.0, expected_vectors);
         assert_eq!(decoded.vectors.2, "xor1");
 
         let restored = s
@@ -797,5 +852,166 @@ mod tests {
                 vectors: None,
             }
         );
+    }
+
+    #[test]
+    fn typed_signal_and_pair_window_delta_shapes() {
+        use crate::presence::Signal;
+        let sig = || Signal(7, "wave".into(), 3);
+        let window = || (10u64, 20u64, [1., 2., 3., 4., 5., 6.]);
+        let row = |signal, pair| {
+            vec![vec![
+                Field::Owned(json!(1)),
+                Field::signal(signal),
+                Field::pair_window(pair),
+            ]]
+        };
+
+        let mut s = RowStream::<Field>::default();
+        let first = s
+            .encode_inner(row(Some(sig()), Some(window())), None)
+            .unwrap()
+            .0;
+        assert_eq!(
+            first["rows"],
+            json!([[1, [7, "wave", 3], [10, 20, [1., 2., 3., 4., 5., 6.]]]])
+        );
+
+        // Unchanged typed fields produce an empty patch.
+        let same = s
+            .encode_inner(row(Some(sig()), Some(window())), None)
+            .unwrap()
+            .0;
+        assert_eq!(same["patch"], json!([]));
+
+        // Changed signal and pair window patch only those columns.
+        let changed = s
+            .encode_inner(
+                row(
+                    Some(Signal(8, "wave".into(), 3)),
+                    Some((11, 20, [1., 2., 3., 4., 5., 6.])),
+                ),
+                None,
+            )
+            .unwrap()
+            .0;
+        assert_eq!(
+            changed["patch"],
+            json!([[0, 1, [8, "wave", 3], 2, [11, 20, [1., 2., 3., 4., 5., 6.]]]])
+        );
+
+        // Removed signal / pair window clear to null.
+        let removed = s.encode_inner(row(None, None), None).unwrap().0;
+        assert_eq!(removed["patch"], json!([[0, 1, null, 2, null]]));
+        assert!(s.rows[0][1].value().is_null());
+        assert!(s.rows[0][2].value().is_null());
+        assert!(matches!(s.rows[0][1], Field::Signal(None)));
+        assert!(matches!(s.rows[0][2], Field::PairWindow(None)));
+    }
+
+    #[test]
+    fn typed_fields_clear_hidden_data_and_match_json_null() {
+        use crate::presence::Signal;
+        let secret = Field::signal(Some(Signal(1, "secret-token".into(), 9)));
+        let cleared = Field::signal(None);
+        assert_ne!(secret, cleared);
+        assert_eq!(cleared, Field::Owned(Value::Null));
+        assert_eq!(cleared, Field::pair_window(None));
+        assert!(cleared.value().is_null());
+        // Null encoding must not retain the previous code bytes.
+        let wire = rmp_serde::to_vec_named(&cleared).unwrap();
+        assert_eq!(wire, rmp_serde::to_vec_named(&Value::Null).unwrap());
+        assert!(
+            !wire
+                .windows(b"secret-token".len())
+                .any(|w| w == b"secret-token")
+        );
+
+        let hidden = Field::pair_window(None);
+        assert_eq!(
+            rmp_serde::to_vec_named(&hidden).unwrap(),
+            rmp_serde::to_vec_named(&Value::Null).unwrap()
+        );
+    }
+
+    #[test]
+    fn typed_fields_named_msgpack_matches_value_and_cross_equality() {
+        use crate::presence::Signal;
+        let signal = Field::signal(Some(Signal(4, "pair:link".into(), 2)));
+        let as_value = Field::Owned(json!([4, "pair:link", 2]));
+        assert_eq!(signal, as_value);
+        assert_eq!(
+            rmp_serde::to_vec_named(&signal).unwrap(),
+            rmp_serde::to_vec_named(&as_value).unwrap()
+        );
+        assert_eq!(
+            rmp_serde::to_vec_named(&signal).unwrap(),
+            rmp_serde::to_vec_named(&json!([4, "pair:link", 2])).unwrap()
+        );
+
+        let window = Field::pair_window(Some((100, 200, [0.5, 0., 1., -0.5, 0., 1.])));
+        let window_value = Field::Owned(json!([100, 200, [0.5, 0., 1., -0.5, 0., 1.]]));
+        assert_eq!(window, window_value);
+        assert_eq!(
+            rmp_serde::to_vec_named(&window).unwrap(),
+            rmp_serde::to_vec_named(&window_value).unwrap()
+        );
+
+        // Shared pointer fast path still short-circuits before value compare.
+        let shared = Field::shared(json!([4, "pair:link", 2]));
+        let twin = match &shared {
+            Field::Shared(a) => Field::Shared(Arc::clone(a)),
+            _ => unreachable!(),
+        };
+        assert_eq!(shared, twin);
+        assert_eq!(shared, signal);
+    }
+
+    #[test]
+    fn typed_fields_sparse_skips_unchanged_and_keeps_ids() {
+        use crate::presence::Signal;
+        let mut s = RowStream::<Field>::default();
+        let initial = vec![
+            vec![
+                Field::Owned(json!(0)),
+                Field::signal(Some(Signal(1, "a".into(), 0))),
+                Field::pair_window(Some((1, 2, [0.; 6]))),
+            ],
+            vec![
+                Field::Owned(json!(1)),
+                Field::signal(None),
+                Field::pair_window(None),
+            ],
+        ];
+        s.encode_inner(initial, None).unwrap();
+        let mut sparse = vec![Vec::new(), Vec::new()];
+        sparse[1] = vec![
+            Field::Owned(json!(1)),
+            Field::signal(Some(Signal(9, "b".into(), 1))),
+            Field::pair_window(None),
+        ];
+        let (packet, previous) = s.encode_snapshot(sparse, None, true).unwrap();
+        assert_eq!(
+            packet,
+            RowPacket {
+                body: json!({"rev":2,"patch":[[1,1,[9,"b",1]]]}),
+                vectors: None,
+            }
+        );
+        assert!(previous.rows[0].is_empty());
+        assert_eq!(s.rows[0][0].value().as_u64(), Some(0));
+        assert!(!s.rows[0][1].value().is_null());
+        assert_eq!(s.rows[1][1], Field::signal(Some(Signal(9, "b".into(), 1))));
+    }
+
+    #[test]
+    fn typed_field_variants_fit_in_existing_field_size() {
+        // Boxed payloads must not grow past the prior Owned/Shared layout.
+        #[allow(dead_code)]
+        enum Baseline {
+            Owned(Value),
+            Shared(Arc<Value>),
+        }
+        assert!(std::mem::size_of::<Field>() <= std::mem::size_of::<Baseline>());
     }
 }
