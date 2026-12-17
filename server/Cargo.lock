@@ -713,15 +713,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "multiplayer-motion"
+version = "0.1.0"
+
+[[package]]
 name = "multiplayer-server"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
- "base64",
  "bytes",
  "futures-util",
  "libc",
+ "multiplayer-motion",
  "rmp-serde",
  "serde",
  "serde_json",

@@ -2,9 +2,10 @@
 //! Supply only authorized rows. Keep one Delivery per ordered socket, tied
 //! to one pool. Drop it on cancelled publication or failed socket write.
 use crate::{
-    rows::{Field, RowStream},
+    rows::{Field, RowPacket, RowStream},
     workers::{Pool, serve_frames},
 };
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{HashMap, VecDeque},
@@ -76,7 +77,7 @@ impl Publication<'_> {
         self.rows.push(fields);
     }
 
-    pub async fn encode(self, column: usize) -> Result<Value, &'static str> {
+    pub async fn encode(self, column: usize) -> Result<RowPacket, &'static str> {
         let rows = self.rows.finish();
         if !self.reuse {
             return self.delivery.encode_fields(self.pool, rows, column).await;
@@ -167,7 +168,7 @@ impl Delivery {
         pool: &Pool,
         rows: Rows,
         column: usize,
-    ) -> Result<Value, &'static str> {
+    ) -> Result<RowPacket, &'static str> {
         self.encode_fields(
             pool,
             rows.into_iter()
@@ -183,7 +184,7 @@ impl Delivery {
         pool: &Pool,
         rows: Vec<Vec<Field>>,
         column: usize,
-    ) -> Result<Value, &'static str> {
+    ) -> Result<RowPacket, &'static str> {
         if pool.count() > 0 && self.retry.is_none_or(|t| Instant::now() >= t) {
             if self.id == 0 {
                 self.id = NEXT
@@ -210,7 +211,7 @@ impl Delivery {
                     return Ok(packet);
                 }
                 // Parse once; malformed replies must not advance this delivery.
-                if let Ok(packet) = serde_json::from_slice(&bytes) {
+                if let Ok(packet) = decode_reply(&bytes) {
                     self.remote = true;
                     let revision = self.local.revision.wrapping_add(1);
                     self.previous =
@@ -230,6 +231,88 @@ impl Delivery {
         Ok(packet)
     }
 }
+const MAX_IPC_DEPTH: usize = 48;
+
+fn decode_msgpack<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> io::Result<T> {
+    crate::workers::length(bytes.len())?;
+    let mut de = rmp_serde::Deserializer::new(std::io::Cursor::new(bytes));
+    de.set_max_depth(MAX_IPC_DEPTH);
+    let value =
+        T::deserialize(&mut de).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    if de.position() != bytes.len() as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "trailing messagepack bytes",
+        ));
+    }
+    Ok(value)
+}
+
+fn encode_reply(packet: &RowPacket) -> io::Result<Vec<u8>> {
+    struct RawBytes<'a>(&'a [u8]);
+    impl Serialize for RawBytes<'_> {
+        fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            s.serialize_bytes(self.0)
+        }
+    }
+    let vectors = packet
+        .vectors
+        .as_ref()
+        .map(|(column, bytes)| (*column, RawBytes(bytes)));
+    let bytes = rmp_serde::to_vec(&(&packet.body, vectors))
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    crate::workers::length(bytes.len())?;
+    Ok(bytes)
+}
+
+fn decode_reply(bytes: &[u8]) -> io::Result<RowPacket> {
+    struct BinBytes(Vec<u8>);
+    impl<'de> Deserialize<'de> for BinBytes {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct BinVisitor;
+            impl serde::de::Visitor<'_> for BinVisitor {
+                type Value = BinBytes;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("messagepack binary bytes")
+                }
+                fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                    Ok(BinBytes(v.to_vec()))
+                }
+                fn visit_byte_buf<E: serde::de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+                    Ok(BinBytes(v))
+                }
+            }
+            deserializer.deserialize_bytes(BinVisitor)
+        }
+    }
+
+    let (body, vectors): (Value, Option<(usize, BinBytes)>) = decode_msgpack(bytes)?;
+    if !body.is_object()
+        || body.get("vectors").is_some()
+        || body
+            .get("rev")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .is_none()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid row packet body",
+        ));
+    }
+    let vectors = match vectors {
+        Some((_, BinBytes(v))) if v.is_empty() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "empty vector payload",
+            ));
+        }
+        Some((column, BinBytes(v))) => Some((column, v)),
+        None => None,
+    };
+    Ok(RowPacket { body, vectors })
+}
+
 #[derive(Default)]
 struct Cache {
     streams: HashMap<u64, (u64, RowStream, usize, RowStream, usize)>,
@@ -239,7 +322,7 @@ struct Cache {
 impl Cache {
     fn reply(&mut self, bytes: &[u8], limit: usize) -> io::Result<Vec<u8>> {
         let (id, n, base, discard, column, rows): (u64, u64, u32, bool, usize, Rows) =
-            serde_json::from_slice(bytes)?;
+            decode_msgpack(bytes)?;
         let mut stream = RowStream::default();
         let mut retained = 0;
         if let Some((last, old, size, prior, prior_size)) = self.streams.remove(&id) {
@@ -263,7 +346,7 @@ impl Cache {
             let (packet, previous) = stream
                 .encode_inner(rows, Some(column))
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            (serde_json::to_vec(&packet)?, previous)
+            (encode_reply(&packet)?, previous)
         };
         self.bytes += bytes.len() + retained;
         self.streams
@@ -294,27 +377,84 @@ fn request(
     column: usize,
     rows: &[Vec<Field>],
 ) -> Result<(Vec<u8>, Vec<usize>), &'static str> {
-    let mut bytes = format!("[{id},{n},{base},{discard},{column},[").into_bytes();
-    let mut ends = Vec::new();
-    for (i, row) in rows.iter().enumerate() {
-        if i > 0 {
-            bytes.push(b',')
-        }
-        bytes.push(b'[');
-        for (j, field) in row.iter().enumerate() {
-            if j > 0 {
-                bytes.push(b',')
-            }
-            let start = bytes.len();
-            serde_json::to_writer(&mut bytes, field).map_err(|_| "invalid field")?;
-            if bytes.len() - start >= 12 {
-                ends.extend([start, bytes.len()]);
-            }
-        }
-        bytes.push(b']');
+    struct CountedWriter<'a> {
+        bytes: &'a mut Vec<u8>,
+        written: &'a std::cell::Cell<usize>,
     }
-    bytes.extend(b"]]");
-    Ok((bytes, ends))
+    impl std::io::Write for CountedWriter<'_> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.bytes.extend_from_slice(buf);
+            self.written.set(self.bytes.len());
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    struct TrackedRow<'a> {
+        row: &'a [Field],
+        written: &'a std::cell::Cell<usize>,
+        ends: &'a std::cell::RefCell<Vec<usize>>,
+    }
+    impl Serialize for TrackedRow<'_> {
+        fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            use serde::ser::SerializeSeq;
+            let mut seq = s.serialize_seq(Some(self.row.len()))?;
+            for field in self.row {
+                let start = self.written.get();
+                seq.serialize_element(field)?;
+                let end = self.written.get();
+                if end - start >= 12 {
+                    self.ends.borrow_mut().extend([start, end]);
+                }
+            }
+            seq.end()
+        }
+    }
+    struct TrackedRows<'a> {
+        rows: &'a [Vec<Field>],
+        written: &'a std::cell::Cell<usize>,
+        ends: &'a std::cell::RefCell<Vec<usize>>,
+    }
+    impl Serialize for TrackedRows<'_> {
+        fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            use serde::ser::SerializeSeq;
+            let mut seq = s.serialize_seq(Some(self.rows.len()))?;
+            for row in self.rows {
+                seq.serialize_element(&TrackedRow {
+                    row,
+                    written: self.written,
+                    ends: self.ends,
+                })?;
+            }
+            seq.end()
+        }
+    }
+
+    let mut bytes = Vec::new();
+    let written = std::cell::Cell::new(0);
+    let ends = std::cell::RefCell::new(Vec::new());
+    let payload = (
+        id,
+        n,
+        base,
+        discard,
+        column,
+        TrackedRows {
+            rows,
+            written: &written,
+            ends: &ends,
+        },
+    );
+    rmp_serde::encode::write(
+        &mut CountedWriter {
+            bytes: &mut bytes,
+            written: &written,
+        },
+        &payload,
+    )
+    .map_err(|_| "invalid field")?;
+    Ok((bytes, ends.into_inner()))
 }
 pub fn serve() -> io::Result<()> {
     let mut dict = crate::dictionary::Dictionary::default();
@@ -328,47 +468,207 @@ mod tests {
     fn withheld_frames_never_advance_receiver() {
         let mut cache = Cache::default();
         for (n, discard, value) in [
-            (1, false, "visible"),
+            (1u64, false, "visible"),
             (2, false, "withheld"),
             (3, true, "also withheld"),
             (4, true, "visible"),
         ] {
-            let b = serde_json::to_vec(&(
-                7,
+            let b = rmp_serde::to_vec(&(
+                7u64,
                 n,
-                if n == 1 { 0 } else { 1 },
+                if n == 1 { 0u32 } else { 1u32 },
                 discard,
-                1,
-                vec![(1, value)],
+                1usize,
+                vec![(1u32, value)],
             ))
             .unwrap();
-            let p: Value = serde_json::from_slice(&cache.reply(&b, 1000).unwrap()).unwrap();
+            let reply = cache.reply(&b, 1000).unwrap();
+            let p = decode_reply(&reply).unwrap();
             if n == 4 {
-                assert_eq!(p, serde_json::json!({"rev":2,"patch":[]}))
+                assert_eq!(p.body, serde_json::json!({"rev":2,"patch":[]}));
+                assert_eq!(p.vectors, None);
             }
         }
     }
     #[test]
     fn isolates_recipients_and_resets_on_gap_or_eviction() {
         let mut cache = Cache::default();
-        let mut send = |id, n, name: &str, limit| {
-            let b = serde_json::to_vec(&(id, n, n - 1, false, 1, vec![(7, name)])).unwrap();
+        let mut send = |id: u64, n: u64, name: &str, limit| {
+            let b = rmp_serde::to_vec(&(id, n, n as u32 - 1, false, 1usize, vec![(7u32, name)]))
+                .unwrap();
             let reply = cache.reply(&b, limit).unwrap();
             if reply.is_empty() {
-                Value::Null
+                None
             } else {
-                serde_json::from_slice(&reply).unwrap()
+                Some(decode_reply(&reply).unwrap())
             }
         };
-        assert_eq!(send(1, 1, "private", 1000)["rows"][0][1], "private");
-        assert_eq!(send(2, 1, "public", 1000)["rows"][0][1], "public");
-        assert_eq!(send(1, 2, "private", 1000)["patch"], serde_json::json!([]));
-        assert!(send(2, 3, "public", 0).is_null());
-        assert!(send(1, 3, "private", 1000).is_null());
+        assert_eq!(send(1, 1, "private", 1000).unwrap()["rows"][0][1], "private");
+        assert_eq!(send(2, 1, "public", 1000).unwrap()["rows"][0][1], "public");
         assert_eq!(
-            send(1, 4, "private", 1000),
-            serde_json::json!({"rev":4,"patch":[]})
+            send(1, 2, "private", 1000).unwrap()["patch"],
+            serde_json::json!([])
         );
+        assert!(send(2, 3, "public", 0).is_none());
+        assert!(send(1, 3, "private", 1000).is_none());
+        assert_eq!(
+            send(1, 4, "private", 1000).unwrap(),
+            RowPacket {
+                body: serde_json::json!({"rev":4,"patch":[]}),
+                vectors: None,
+            }
+        );
+    }
+    #[test]
+    fn binary_ipc_preserves_local_parity_dictionary_and_rollback() {
+        let mut local = RowStream::<Field>::default();
+        let mut cache = Cache::default();
+        let mut tx = crate::dictionary::Dictionary::default();
+        let mut rx = crate::dictionary::Dictionary::default();
+
+        let make_rows = |tick: u32| -> Vec<Vec<Field>> {
+            (0..8)
+                .map(|i| {
+                    let x = if i == 0 { tick as f32 * 0.5 } else { 0.0 };
+                    vec![
+                        Field::Owned(i.into()),
+                        Field::shared(serde_json::json!([x, 1.0, -2.0])),
+                        Field::shared(serde_json::json!("shared-secret-token")),
+                    ]
+                })
+                .collect()
+        };
+
+        let mut base = 0u32;
+        let mut serial = 0u64;
+        for (tick, discard) in [(1, false), (2, false), (3, true), (4, false)] {
+            serial += 1;
+            let rows = make_rows(tick);
+            let (raw_req, ends) = request(9, serial, base, discard, 1, &rows).unwrap();
+            assert!(!ends.is_empty());
+            let packed = tx.pack(&raw_req, &ends);
+            if tick >= 2 {
+                assert!(packed.len() < raw_req.len());
+            }
+            let unpacked = rx.unpack(&packed).unwrap();
+            assert_eq!(unpacked, raw_req);
+
+            let reply = cache.reply(&unpacked, 1024 * 1024).unwrap();
+            let delegated = decode_reply(&reply).unwrap();
+            let (expected, old) = local.encode_inner(rows, Some(1)).unwrap();
+            assert_eq!(delegated, expected, "tick {tick}");
+
+            if let Some((col, vec_bytes)) = &delegated.vectors {
+                assert_eq!(*col, 1);
+                let mut marker = vec![0x92, 0x01, 0xc4, vec_bytes.len() as u8];
+                marker.extend_from_slice(vec_bytes);
+                assert!(reply.windows(marker.len()).any(|w| w == marker));
+            }
+
+            if tick == 2 {
+                // Simulate withheld frame: roll local baseline back before tick 3.
+                local = old;
+                base = local.revision;
+            } else {
+                base = local.revision;
+            }
+        }
+    }
+    #[test]
+    fn strict_msgpack_ipc_rejects_malformed_requests_and_replies() {
+        let mut cache = Cache::default();
+        // Empty, legacy JSON, wrong arity, trailing bytes, excess depth, oversize.
+        assert!(cache.reply(b"", 1000).is_err());
+        assert!(cache.reply(br#"[1,1,0,false,1,[]]"#, 1000).is_err());
+        let short_tuple = rmp_serde::to_vec(&(1u64, 1u64, 0u32, false, 1usize)).unwrap();
+        assert!(cache.reply(&short_tuple, 1000).is_err());
+        let mut trailing_req = rmp_serde::to_vec(&(
+            1u64,
+            1u64,
+            0u32,
+            false,
+            1usize,
+            Vec::<Vec<Value>>::new(),
+        ))
+        .unwrap();
+        trailing_req.push(0x00);
+        assert!(cache.reply(&trailing_req, 1000).is_err());
+        let mut deep_req = rmp_serde::to_vec(&(1u64, 1u64, 0u32, false, 1usize)).unwrap();
+        // Rewrite 5-tuple header to 6-tuple and wrap a 50-deep nested array in rows.
+        deep_req[0] = 0x96;
+        deep_req.extend(std::iter::repeat_n(0x91, 50));
+        deep_req.push(0x00);
+        assert!(cache.reply(&deep_req, 1000).is_err());
+        let oversized = vec![0u8; 1024 * 1024 + 1];
+        assert!(cache.reply(&oversized, 1000).is_err());
+
+        // Malformed replies: empty, JSON, wrong tuple, trailing bytes, non-object body,
+        // missing/invalid rev, embedded vectors key, non-bin vector payload, empty bin, depth.
+        assert!(decode_reply(b"").is_err());
+        assert!(decode_reply(br#"{"rev":1,"rows":[]}"#).is_err());
+        assert!(decode_reply(&rmp_serde::to_vec(&(serde_json::json!({"rev":1}),)).unwrap()).is_err());
+        let mut trailing_rep =
+            rmp_serde::to_vec(&(serde_json::json!({"rev":1,"patch":[]}), None::<(usize, Vec<u8>)>))
+                .unwrap();
+        trailing_rep.push(0xc0);
+        assert!(decode_reply(&trailing_rep).is_err());
+        assert!(
+            decode_reply(
+                &rmp_serde::to_vec(&(serde_json::json!([1, 2]), None::<(usize, Vec<u8>)>)).unwrap()
+            )
+            .is_err()
+        );
+        assert!(
+            decode_reply(
+                &rmp_serde::to_vec(&(serde_json::json!({"rev":-1}), None::<(usize, Vec<u8>)>))
+                    .unwrap()
+            )
+            .is_err()
+        );
+        assert!(
+            decode_reply(
+                &rmp_serde::to_vec(&(
+                    serde_json::json!({"rev":1,"vectors":[1,"AA==","xor1"]}),
+                    None::<(usize, Vec<u8>)>
+                ))
+                .unwrap()
+            )
+            .is_err()
+        );
+        // Vec<u8> serialized normally is a MsgPack array of ints, not MsgPack bin.
+        assert!(
+            decode_reply(
+                &rmp_serde::to_vec(&(
+                    serde_json::json!({"rev":1,"patch":[]}),
+                    Some((1usize, vec![1u8, 2u8]))
+                ))
+                .unwrap()
+            )
+            .is_err()
+        );
+        // Empty MsgPack bin payload must fail.
+        let empty_bin_reply = encode_reply(&RowPacket {
+            body: serde_json::json!({"rev": 1, "patch": []}),
+            vectors: Some((1, Vec::new())),
+        })
+        .unwrap();
+        assert!(decode_reply(&empty_bin_reply).is_err());
+        // Oversized reply buffer must fail before parsing.
+        assert!(decode_reply(&oversized).is_err());
+        // Excess depth in reply must fail.
+        let mut deep_rep = vec![0x92, 0x81, 0xa3, b'r', b'e', b'v'];
+        deep_rep.pop();
+        let _ = deep_rep;
+        let mut nested_val = serde_json::json!(1);
+        for _ in 0..50 {
+            nested_val = serde_json::json!([nested_val]);
+        }
+        let deep_rep = rmp_serde::to_vec(&(
+            serde_json::json!({"rev":1,"patch":nested_val}),
+            None::<(usize, Vec<u8>)>,
+        ))
+        .unwrap();
+        assert!(decode_reply(&deep_rep).is_err());
     }
 }
 
@@ -425,7 +725,13 @@ async fn retained_publications_preserve_rollback_revocation_and_membership() {
     assert!(!p.retain_if(2, |r| r[1].value().is_null()));
     p.push(row(2, Value::Null));
     let packet = p.encode(1).await.unwrap();
-    assert_eq!(packet, serde_json::json!({"rev":2,"patch":[[1,1,null]]}));
+    assert_eq!(
+        packet,
+        RowPacket {
+            body: serde_json::json!({"rev":2,"patch":[[1,1,null]]}),
+            vectors: None,
+        }
+    );
     assert_eq!(ptr, d.local.rows[0].as_ptr());
     assert!(matches!(d.publish_on(&handle, async { Some(WriteOutcome::Withheld(8)) }).await, Some(WriteOutcome::Withheld(8))));
     assert_eq!(ptr, d.local.rows[0].as_ptr());

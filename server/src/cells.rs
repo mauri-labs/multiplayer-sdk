@@ -97,7 +97,10 @@ impl Grid {
         self.positions.insert(id, next);
     }
     pub fn candidates(&self, p: Pose) -> Vec<u32> {
-        self.neighborhood(p).flat_map(|(_, b)| b.ids()).collect()
+        let mut ids: Vec<u32> = self.neighborhood(p).flat_map(|(_, b)| b.ids()).collect();
+        // HashMap bucket order is not stable; callers expect deterministic IDs.
+        ids.sort_unstable();
+        ids
     }
     pub(crate) fn neighborhood(
         &self,
@@ -209,6 +212,7 @@ impl Subscription {
                 self.focus = None;
             }
             self.poses.clear();
+            self.windows.clear();
             self.members.clear();
             self.epoch = None;
             self.owner = Some(id);
@@ -221,6 +225,11 @@ impl Subscription {
     /// publication. Only the removal pass can be skipped for identical IDs.
     pub(crate) fn retain(&mut self, ids: &[u32]) {
         self.focus = self.focus.filter(|id| ids.binary_search(id).is_ok());
+        // Pair windows are bounded by current membership; prune without
+        // forcing a pose rebuild when the ID set is unchanged.
+        if !self.windows.is_empty() {
+            self.windows.retain(|id, _| ids.binary_search(id).is_ok());
+        }
         if self.members == ids && self.poses.len() == ids.len() {
             return;
         }
@@ -310,5 +319,49 @@ mod tests {
         assert_eq!(s.sample_interval(1), Some(Duration::ZERO));
         s.retain(&[]);
         assert_eq!(s.sample_interval(1), None);
+    }
+
+    #[test]
+    fn membership_churn_evicts_poses_and_pair_windows() {
+        let mut s = Subscription::default();
+        s.bind(1);
+        let t = Instant::now();
+        s.sample(2, [0.; 4], t, Duration::ZERO);
+        s.sample(3, [1.; 4], t, Duration::ZERO);
+        s.windows
+            .insert(2, (t, t, [[0.; 4], [1.; 4]]));
+        s.windows
+            .insert(3, (t, t, [[1.; 4], [0.; 4]]));
+        s.retain(&[2]);
+        assert!(s.contains(2));
+        assert!(!s.contains(3));
+        assert!(s.pair_window(2).is_some());
+        assert!(s.pair_window(3).is_none());
+        s.retain(&[2]);
+        assert!(s.pair_window(2).is_some());
+        s.bind(9);
+        assert!(!s.contains(2));
+        assert!(s.pair_window(2).is_none());
+    }
+
+    #[test]
+    fn candidates_are_sorted_and_empty_cells_evict() {
+        let mut g = Grid::new(Interest {
+            cell_size: 10.,
+            near: 5.,
+            enter: 20.,
+            leave: 30.,
+            far_interval: Duration::ZERO,
+        });
+        g.update(3, [0., 0., 0., 0.]);
+        g.update(1, [1., 0., 0., 0.]);
+        g.update(2, [25., 0., 0., 0.]);
+        assert_eq!(g.candidates([0.; 4]), [1, 2, 3]);
+        g.remove(2);
+        assert_eq!(g.candidates([0.; 4]), [1, 3]);
+        g.remove(1);
+        g.remove(3);
+        assert!(g.candidates([0.; 4]).is_empty());
+        assert!(g.cells.is_empty());
     }
 }

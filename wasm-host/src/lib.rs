@@ -1,10 +1,13 @@
 //! Sandboxed synchronous rule execution. No ambient host imports are linked.
-use anyhow::{Context, Result, anyhow, ensure};
+extern crate alloc;
+
+#[allow(dead_code)]
+#[path = "../../sdk/rust/src/binary.rs"]
+mod binary;
+
+use anyhow::{Result, anyhow, ensure};
 use serde_json::Value;
-use std::{
-    io::{self, Write},
-    sync::Arc,
-};
+use std::sync::Arc;
 use wasmtime::component::{Component, Linker};
 use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder};
 
@@ -38,23 +41,6 @@ struct Host {
     read_budget: usize,
 }
 
-struct LimitedBytes {
-    bytes: Vec<u8>,
-    limit: usize,
-}
-impl Write for LimitedBytes {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() > self.limit - self.bytes.len() {
-            return Err(io::Error::other("map value too large"));
-        }
-        self.bytes.extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 impl mauri::match_rules::level::Host for Host {
     fn read(&mut self, pointer: String) -> Result<Option<Vec<u8>>, String> {
         if pointer.len() > 256 || !pointer.starts_with('/') || self.read_budget < 64 {
@@ -64,20 +50,15 @@ impl mauri::match_rules::level::Host for Host {
         let Some(value) = self.map.as_ref().and_then(|map| map.pointer(&pointer)) else {
             return Ok(None);
         };
-        let mut writer = LimitedBytes {
-            bytes: Vec::new(),
-            limit: self.read_budget.min(16 * 1024),
-        };
+        let limit = self.read_budget.min(16 * 1024);
         // A rejected lookup still consumes its allowance. In particular a
         // large string can fail on its first write without filling the buffer.
-        if value.as_str().is_some_and(|text| text.len() > writer.limit)
-            || serde_json::to_writer(&mut writer, value).is_err()
-        {
-            self.read_budget -= writer.limit;
+        let Ok(bytes) = binary::encode_value_limited(value, limit) else {
+            self.read_budget -= limit;
             return Err("map value exceeds budget".into());
-        }
-        self.read_budget -= writer.bytes.len();
-        Ok(Some(writer.bytes))
+        };
+        self.read_budget -= bytes.len();
+        Ok(Some(bytes))
     }
 }
 fn reply<T>(value: Result<T, String>) -> Result<T> {
@@ -90,14 +71,17 @@ fn reply<T>(value: Result<T, String>) -> Result<T> {
 }
 
 fn decode(bytes: &[u8], limit: usize) -> Result<Value> {
-    ensure!(bytes.len() <= limit, "component output exceeds budget");
-    serde_json::from_slice(bytes).context("invalid component JSON")
+    binary::decode_value_limited(bytes, limit).map_err(|e| match e {
+        binary::Error::LimitExceeded => anyhow!("component output exceeds budget"),
+        other => anyhow!("invalid component MessagePack: {other}"),
+    })
 }
 
 fn encode(value: &Value) -> Result<Vec<u8>> {
-    let data = serde_json::to_vec(value)?;
-    ensure!(data.len() <= MAX_INPUT, "component input exceeds budget");
-    Ok(data)
+    binary::encode_value_limited(value, MAX_INPUT).map_err(|e| match e {
+        binary::Error::LimitExceeded => anyhow!("component input exceeds budget"),
+        other => anyhow!("invalid component input: {other}"),
+    })
 }
 
 impl Runtime {
@@ -209,5 +193,50 @@ impl multiplayer_server::runtime::Rules for Instance {
     }
     fn save(&mut self) -> Result<Vec<u8>> {
         Instance::save(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mauri::match_rules::level::Host as LevelHost;
+    use serde_json::json;
+
+    #[test]
+    fn encode_and_decode_enforce_msgpack_and_budgets() {
+        let value = json!({"players": 2, "events": [{"type": "move", "x": 1.5}]});
+        let encoded = encode(&value).unwrap();
+        assert_eq!(decode(&encoded, MAX_VIEW).unwrap(), value);
+
+        let over_input = Value::String("a".repeat(MAX_INPUT));
+        assert!(encode(&over_input).is_err());
+
+        assert!(decode(&encoded, encoded.len() - 1).is_err());
+        assert!(decode(b"{}", MAX_VIEW).is_err());
+        assert!(decode(&[0x82, 0xa1, b'k', 0x01, 0xa1, b'k', 0x02], MAX_VIEW).is_err());
+    }
+
+    #[test]
+    fn map_reads_encode_msgpack_and_enforce_read_budget() {
+        let mut host = Host {
+            limits: StoreLimitsBuilder::new().build(),
+            map: Some(Arc::new(json!({
+                "spawn": [1, 2],
+                "huge": "x".repeat(20 * 1024),
+            }))),
+            read_budget: 64 * 1024,
+        };
+
+        assert!(host.read("spawn".into()).is_err());
+        assert_eq!(host.read("/missing".into()).unwrap(), None);
+        assert_eq!(host.read_budget, 64 * 1024 - 64);
+
+        let bytes = host.read("/spawn".into()).unwrap().unwrap();
+        assert_eq!(binary::decode_value(&bytes).unwrap(), json!([1, 2]));
+        assert_eq!(host.read_budget, 64 * 1024 - 128 - bytes.len());
+
+        let before_huge = host.read_budget;
+        assert!(host.read("/huge".into()).is_err());
+        assert_eq!(host.read_budget, before_huge - 64 - 16 * 1024);
     }
 }

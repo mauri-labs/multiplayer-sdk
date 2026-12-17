@@ -6,6 +6,7 @@ use crate::{
     workers::{Pool, serve_frames},
 };
 use std::{
+    cmp::Ordering,
     collections::HashMap,
     io,
     sync::{Arc, OnceLock},
@@ -34,12 +35,14 @@ impl Bucket {
     fn freeze(&self) -> Arc<Vec<u8>> {
         self.frozen
             .get_or_init(|| {
-                let mut bytes = Vec::with_capacity(self.points.len() * 12);
-                let mut ids = self.ids().collect::<Vec<_>>();
-                ids.sort_unstable();
-                for id in ids {
+                // Sort (id, xz) pairs once; avoid a second HashMap probe per id.
+                let mut entries: Vec<(u32, [f32; 2])> =
+                    self.points.iter().map(|(&id, &p)| (id, p)).collect();
+                entries.sort_unstable_by_key(|(id, _)| *id);
+                let mut bytes = Vec::with_capacity(entries.len() * 12);
+                for (id, point) in entries {
                     bytes.extend(id.to_le_bytes());
-                    for x in self.points[&id] {
+                    for x in point {
                         bytes.extend(x.to_le_bytes())
                     }
                 }
@@ -95,41 +98,49 @@ impl Selection {
         {
             return Some((self.ranked, false));
         }
-        // Diff only changed buckets. An ID may cross between two dirty cells,
-        // so collect all old positions before consuming the current ones.
+        // Diff only changed buckets. Neighborhood cells are sorted by key, so
+        // a linear merge replaces per-cell binary searches. An ID may cross
+        // between two dirty cells, so collect old positions before live ones.
         let mut old = HashMap::new();
         let mut fresh = Vec::new();
         let mut unchanged = false;
-        for (key, bytes) in &q.cells {
-            if live
-                .cells
-                .binary_search_by_key(key, |p| p.0)
-                .is_ok_and(|i| Arc::ptr_eq(bytes, &live.cells[i].1))
-            {
-                unchanged = true;
-                continue;
-            }
-            for b in bytes.chunks_exact(12) {
-                old.insert(word(b), &b[4..]);
-            }
-        }
-        for (key, bytes) in &live.cells {
-            if q.cells
-                .binary_search_by_key(key, |p| p.0)
-                .is_ok_and(|i| Arc::ptr_eq(bytes, &q.cells[i].1))
-            {
-                continue;
-            }
-            for b in bytes.chunks_exact(12) {
-                let id = word(b);
-                if old.get(&id) == Some(&&b[4..]) {
-                    old.remove(&id);
-                    unchanged = true;
-                    continue;
+        let mut i = 0;
+        let mut j = 0;
+        while i < q.cells.len() || j < live.cells.len() {
+            let cmp = match (q.cells.get(i).map(|c| c.0), live.cells.get(j).map(|c| c.0)) {
+                (Some(a), Some(b)) => a.cmp(&b),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => break,
+            };
+            match cmp {
+                Ordering::Equal => {
+                    let (_, old_bytes) = &q.cells[i];
+                    let (_, new_bytes) = &live.cells[j];
+                    if Arc::ptr_eq(old_bytes, new_bytes) {
+                        unchanged = true;
+                    } else {
+                        for b in old_bytes.chunks_exact(12) {
+                            old.insert(word(b), &b[4..]);
+                        }
+                        for b in new_bytes.chunks_exact(12) {
+                            push_live(b, origin, grid.policy.leave, &mut old, &mut fresh, &mut unchanged);
+                        }
+                    }
+                    i += 1;
+                    j += 1;
                 }
-                let d = (origin[0] - number(&b[4..])).hypot(origin[2] - number(&b[8..]));
-                if d <= grid.policy.leave {
-                    fresh.push((id, d))
+                Ordering::Less => {
+                    for b in q.cells[i].1.chunks_exact(12) {
+                        old.insert(word(b), &b[4..]);
+                    }
+                    i += 1;
+                }
+                Ordering::Greater => {
+                    for b in live.cells[j].1.chunks_exact(12) {
+                        push_live(b, origin, grid.policy.leave, &mut old, &mut fresh, &mut unchanged);
+                    }
+                    j += 1;
                 }
             }
         }
@@ -139,17 +150,44 @@ impl Selection {
         let mut ranked = self.ranked;
         ranked.retain(|(id, _)| !old.contains_key(id));
         ranked.extend(fresh);
-        ranked.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+        ranked.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
         Some((ranked, true))
+    }
+}
+fn push_live(
+    b: &[u8],
+    origin: Pose,
+    leave: f32,
+    old: &mut HashMap<u32, &[u8]>,
+    fresh: &mut Vec<(u32, f32)>,
+    unchanged: &mut bool,
+) {
+    let id = word(b);
+    if old.get(&id).is_some_and(|prev| *prev == &b[4..]) {
+        old.remove(&id);
+        *unchanged = true;
+        return;
+    }
+    let d = (origin[0] - number(&b[4..])).hypot(origin[2] - number(&b[8..]));
+    if d <= leave {
+        fresh.push((id, d));
     }
 }
 impl Query {
     fn wire(&self) -> (Vec<u8>, Vec<usize>) {
-        let mut bytes = Vec::new();
+        let payload: usize = self.cells.iter().map(|(_, c)| c.len()).sum();
+        let mut bytes = Vec::with_capacity(12 + payload);
         for x in [self.origin[0], self.origin[2], self.policy.leave] {
             bytes.extend(x.to_le_bytes())
         }
-        let mut ends = vec![12];
+        // One dictionary slot per 80-record cell block; reserve ends up front.
+        let slots = self
+            .cells
+            .iter()
+            .map(|(_, c)| c.len().div_ceil(12 * 80))
+            .sum::<usize>();
+        let mut ends = Vec::with_capacity(1 + slots);
+        ends.push(12);
         for (_, cell) in &self.cells {
             // Stable cell-local blocks fit one dictionary slot each.
             for chunk in cell.chunks(12 * 80) {
@@ -310,5 +348,41 @@ mod tests {
         let q = g.query(1, p);
         g.update(1, [1., 0., 0., 0.]);
         assert!(result(q).current(&g, 1, [1., 0., 0., 0.]).is_none());
+    }
+
+    #[test]
+    fn visibility_repair_stays_sorted_across_cell_churn() {
+        let mut g = Grid::new(Interest {
+            cell_size: 24.,
+            near: 18.,
+            enter: 48.,
+            leave: 56.,
+            far_interval: std::time::Duration::ZERO,
+        });
+        let origin = [0.; 4];
+        for id in 1..=8 {
+            g.update(id, [(id as f32 - 1.) * 3., 0., 0., 0.]);
+        }
+        let q = g.query(1, origin);
+        let ranked = {
+            let reply = rank(&q.wire().0).unwrap();
+            decode(&reply).unwrap()
+        };
+        assert!(ranked.windows(2).all(|w| w[0].1 <= w[1].1));
+        // Move one peer across a cell boundary and drop another so repair must
+        // merge dirty buckets without a full re-rank when shared cells remain.
+        g.update(8, [50., 0., 0., 0.]);
+        g.remove(4);
+        g.update(9, [2., 0., 0., 0.]);
+        let selection = Selection { query: q, ranked };
+        let (fixed, repaired) = selection.current(&g, 1, origin).unwrap();
+        assert!(repaired);
+        assert!(fixed.windows(2).all(|w| {
+            w[0].1 < w[1].1 || (w[0].1 == w[1].1 && w[0].0 < w[1].0)
+        }));
+        assert!(!fixed.iter().any(|(id, _)| *id == 4));
+        assert!(fixed.iter().any(|(id, _)| *id == 9));
+        let full = decode(&rank(&g.query(1, origin).wire().0).unwrap()).unwrap();
+        assert_eq!(fixed, full);
     }
 }

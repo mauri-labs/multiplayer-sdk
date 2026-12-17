@@ -6,7 +6,6 @@ use futures_util::{
     SinkExt, StreamExt,
     stream::{SplitSink, SplitStream},
 };
-use serde_json::Value;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio_util::codec::{FramedRead, LengthDelimitedCodec};
@@ -60,8 +59,24 @@ pub fn websocket(socket: WebSocket) -> (Writer, Reader) {
         },
     )
 }
+/// C2S: 8-byte sequence/barrier header + body <= 4088.
+fn c2s_frame_len_ok(len: usize) -> bool {
+    (9..=4096).contains(&len)
+}
+
+/// Direct MessagePack decode from borrowed frame body. No JSON intermediate.
+fn decode_frame_body<T: serde::de::DeserializeOwned>(body: &[u8]) -> Option<T> {
+    let mut de = rmp_serde::Deserializer::new(std::io::Cursor::new(body));
+    de.set_max_depth(48);
+    let value = <T as serde::Deserialize>::deserialize(&mut de).ok()?;
+    if de.position() != body.len() as u64 {
+        return None;
+    }
+    Some(value)
+}
+
 impl Reader {
-    pub async fn recv(&mut self) -> Option<(u32, bool, Value)> {
+    pub async fn recv<T: serde::de::DeserializeOwned>(&mut self) -> Option<(u32, bool, T)> {
         loop {
             let (bytes, reliable) = match &mut self.source {
                 Source::Ws(rx) => match rx.next().await?.ok()? {
@@ -75,7 +90,7 @@ impl Reader {
                 d=c.receive_datagram()=> (bytes::Bytes::copy_from_slice(&d.ok()?),false)
                 },
             };
-            if bytes.len() > 4096 || bytes.len() < 9 {
+            if !c2s_frame_len_ok(bytes.len()) {
                 return None;
             }
             let n = u32::from_be_bytes(bytes[..4].try_into().ok()?);
@@ -86,34 +101,27 @@ impl Reader {
                 }
                 continue;
             }
-            let mut de = rmp_serde::Deserializer::new(std::io::Cursor::new(&bytes[8..]));
-            de.set_max_depth(48);
-            let value = <Value as serde::Deserialize>::deserialize(&mut de).ok()?;
-            if de.position() != bytes.len() as u64 - 8 {
-                return None;
-            }
+            let value = decode_frame_body(&bytes[8..])?;
             return Some((n, reliable, value));
         }
     }
 }
 impl Writer {
     /// Independent state only. The caller must also supply a reliable checkpoint.
-    pub fn try_state<T: serde::Serialize + ?Sized>(&self, value: &T) -> bool {
+    pub fn try_datagram_bytes(&self, bytes: impl Into<bytes::Bytes>) -> bool {
         let Self::Quic(c, _) = self else { return false };
         let Some(limit) = c.max_datagram_size() else {
             return false;
         };
-        let Ok(bytes) = rmp_serde::to_vec_named(value) else {
-            return false;
-        };
+        let bytes = bytes.into();
         bytes.len() <= limit && c.send_datagram(bytes).is_ok()
     }
 
-    pub async fn send<T: serde::Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
-        let bytes = rmp_serde::to_vec_named(value)?;
+    pub async fn send_bytes(&mut self, bytes: impl Into<bytes::Bytes>) -> Result<()> {
+        let bytes = bytes.into();
         ensure!(bytes.len() <= 8 * 1024 * 1024);
         match self {
-            Self::Ws(tx) => tx.send(Message::Binary(bytes.into())).await?,
+            Self::Ws(tx) => tx.send(Message::Binary(bytes)).await?,
             Self::Quic(_, tx) => {
                 tx.write_u32(bytes.len() as u32).await?;
                 tx.write_all(&bytes).await?;
@@ -121,25 +129,40 @@ impl Writer {
         }
         Ok(())
     }
-    pub async fn close(&mut self, code: u16, reason: &'static str) {
-        match self {
-            Self::Ws(tx) => {
-                let _ = tx
-                    .send(Message::Close(Some(CloseFrame {
-                        code,
-                        reason: reason.into(),
-                    })))
-                    .await;
-            }
-            Self::Quic(c, tx) => {
-                // QUIC connection errors are not browser session close codes.
-                let data = rmp_serde::to_vec_named(&serde_json::json!({"closeCode":code})).unwrap();
-                let _ = tx.write_u32(data.len() as u32).await;
-                let _ = tx.write_all(&data).await;
-                let _ = tx.finish().await;
-                c.close(0u32.into(), reason.as_bytes());
-            }
+
+    pub fn try_state<T: serde::Serialize + ?Sized>(&self, value: &T) -> bool {
+        // WebSocket has no datagram path — skip serialize.
+        if !matches!(self, Self::Quic(..)) {
+            return false;
         }
+        let Ok(bytes) = rmp_serde::to_vec_named(value) else {
+            return false;
+        };
+        self.try_datagram_bytes(bytes)
+    }
+
+    pub async fn send<T: serde::Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
+        let bytes = rmp_serde::to_vec_named(value)?;
+        self.send_bytes(bytes).await
+    }
+    pub async fn close(&mut self, code: u16, reason: &'static str) {
+        if let Self::Ws(tx) = self {
+            let _ = tx
+                .send(Message::Close(Some(CloseFrame {
+                    code,
+                    reason: reason.into(),
+                })))
+                .await;
+            return;
+        }
+        // QUIC connection errors are not browser session close codes.
+        let data = rmp_serde::to_vec_named(&serde_json::json!({ "closeCode": code })).unwrap();
+        let _ = self.send_bytes(data).await;
+        let Self::Quic(c, tx) = self else {
+            return;
+        };
+        let _ = tx.finish().await;
+        c.close(0u32.into(), reason.as_bytes());
     }
 }
 pub async fn listen(
@@ -270,7 +293,44 @@ fn writer_serializes_borrowed_snapshots_within_wire_limit() {
     let bytes = rmp_serde::to_vec_named(&snap).unwrap();
     assert!(!bytes.is_empty());
     assert!(bytes.len() <= 8 * 1024 * 1024);
-    // Same wire path as Writer::send / try_state: owned buffer, no reuse across await.
+    // Same wire path as Writer::send_bytes / try_datagram_bytes: owned buffer, no reuse across await.
     let again = rmp_serde::to_vec_named(&snap).unwrap();
     assert_eq!(bytes, again);
+    assert!(bytes.len() <= 8 * 1024 * 1024);
+}
+
+#[test]
+fn typed_frame_body_good_bad_extra_and_oversized() {
+    #[derive(serde::Serialize, serde::Deserialize, PartialEq, Debug)]
+    struct ActionFrame<F, A> {
+        frame: F,
+        actions: A,
+    }
+
+    let hello = rmp_serde::to_vec("hello").unwrap();
+    assert_eq!(decode_frame_body::<String>(&hello).as_deref(), Some("hello"));
+
+    let frame = ActionFrame {
+        frame: 7u32,
+        actions: "jump".to_string(),
+    };
+    let named = rmp_serde::to_vec_named(&frame).unwrap();
+    assert_eq!(
+        decode_frame_body::<ActionFrame<u32, String>>(&named),
+        Some(frame)
+    );
+
+    // Wrong type: MessagePack string is not u32.
+    assert!(decode_frame_body::<u32>(&hello).is_none());
+    // Trailing junk after a complete value.
+    let mut extra = hello.clone();
+    extra.push(0xc0); // nil
+    assert!(decode_frame_body::<String>(&extra).is_none());
+
+    assert!(c2s_frame_len_ok(9));
+    assert!(c2s_frame_len_ok(4096));
+    assert!(!c2s_frame_len_ok(8));
+    assert!(!c2s_frame_len_ok(4097));
+    // Max body (4088) still fits the C2S frame budget with the 8-byte header.
+    assert!(c2s_frame_len_ok(8 + 4088));
 }

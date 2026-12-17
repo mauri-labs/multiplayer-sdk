@@ -51,29 +51,29 @@ pub enum EncodeError {
     Range,
 }
 
-/// Reusable LSB0 bitmap and slot list scratch (no encode heap beyond `out`).
+/// Reusable LSB0 bitmap and slot list scratch (fixed stack arrays; no encode heap beyond `out`).
 pub struct Mask {
     roster_len: usize,
-    bitmap: Vec<u8>,
-    slots: Vec<u8>,
+    bitmap: [u8; 32],
+    slots: [u8; MAX_ROSTER_SLOTS],
+    len: usize,
 }
 
 impl Mask {
     pub fn new(roster_len: usize) -> Self {
         assert!(roster_len <= MAX_ROSTER_SLOTS);
-        let bitmap_len = roster_len.div_ceil(8);
         Self {
             roster_len,
-            bitmap: alloc::vec![0; bitmap_len],
-            slots: Vec::new(),
+            bitmap: [0; 32],
+            slots: [0; MAX_ROSTER_SLOTS],
+            len: 0,
         }
     }
 
     pub fn clear(&mut self) {
-        for b in &mut self.bitmap {
-            *b = 0;
-        }
-        self.slots.clear();
+        let n = self.bitmap_len();
+        self.bitmap[..n].fill(0);
+        self.len = 0;
     }
 
     pub fn set(&mut self, slot: u8) -> Result<(), EncodeError> {
@@ -81,15 +81,29 @@ impl Mask {
         if s >= self.roster_len {
             return Err(EncodeError::Slot);
         }
-        self.bitmap[s / 8] |= 1 << (s % 8);
-        if let Err(i) = self.slots.binary_search(&slot) {
-            self.slots.insert(i, slot);
+        let byte = s / 8;
+        let bit = 1u8 << (s % 8);
+        if self.bitmap[byte] & bit != 0 {
+            return Ok(());
         }
+        self.bitmap[byte] |= bit;
+        // Sorted sequential inserts append; only out-of-order needs a shift.
+        if self.len == 0 || slot > self.slots[self.len - 1] {
+            self.slots[self.len] = slot;
+            self.len += 1;
+            return Ok(());
+        }
+        let i = self.slots[..self.len]
+            .binary_search(&slot)
+            .expect_err("bitmap bit unset implies slot absent");
+        self.slots.copy_within(i..self.len, i + 1);
+        self.slots[i] = slot;
+        self.len += 1;
         Ok(())
     }
 
     pub fn slots(&self) -> &[u8] {
-        &self.slots
+        &self.slots[..self.len]
     }
 
     fn bitmap_len(&self) -> usize {
@@ -888,5 +902,63 @@ mod tests {
             decode(&out, 1, 0, 3, &base, &mut poses, &mut scratch),
             Err(DecodeError::Reserved)
         ));
+    }
+
+    #[test]
+    fn mask_duplicate_noop() {
+        let mut mask = Mask::new(8);
+        mask.set(3).unwrap();
+        mask.set(3).unwrap();
+        assert_eq!(mask.slots(), &[3]);
+        assert_eq!(mask.slots().len(), 1);
+    }
+
+    #[test]
+    fn mask_out_of_order_stays_sorted() {
+        let mut mask = Mask::new(16);
+        mask.set(5).unwrap();
+        mask.set(1).unwrap();
+        mask.set(9).unwrap();
+        mask.set(1).unwrap();
+        mask.set(3).unwrap();
+        assert_eq!(mask.slots(), &[1, 3, 5, 9]);
+        mask.clear();
+        assert_eq!(mask.slots(), &[] as &[u8]);
+        mask.set(2).unwrap();
+        assert_eq!(mask.slots(), &[2]);
+    }
+
+    #[test]
+    fn mask_full_255_sequential() {
+        let mut mask = Mask::new(MAX_ROSTER_SLOTS);
+        for s in 0..MAX_ROSTER_SLOTS as u8 {
+            mask.set(s).unwrap();
+        }
+        assert_eq!(mask.slots().len(), MAX_ROSTER_SLOTS);
+        assert_eq!(mask.slots()[0], 0);
+        assert_eq!(mask.slots()[254], 254);
+        assert_eq!(mask.set(255), Err(EncodeError::Slot));
+        mask.clear();
+        assert_eq!(mask.slots().len(), 0);
+        for s in 0..MAX_ROSTER_SLOTS as u8 {
+            mask.set(s).unwrap();
+        }
+        let base: Vec<Pose> = (0..MAX_ROSTER_SLOTS)
+            .map(|i| Pose::new(i as i32, 0, 0))
+            .collect();
+        let changes: Vec<_> = (0..MAX_ROSTER_SLOTS as u8)
+            .map(|i| (i, Pose::new(i as i32 + 1, 0, 0)))
+            .collect();
+        let mut out = Vec::new();
+        encode(&mut out, &mut mask, 1, 0, 7, MAX_ROSTER_SLOTS, &base, &changes).unwrap();
+        assert_eq!(out[12] & FLAG_ADDR_MASK, ADDR_ALL);
+        assert_eq!(out[13], 255);
+        let mut poses = Vec::new();
+        let mut scratch = Vec::new();
+        let tick = decode(&out, 1, 0, MAX_ROSTER_SLOTS, &base, &mut poses, &mut scratch).unwrap();
+        assert_eq!(tick, 7);
+        assert_eq!(poses.len(), MAX_ROSTER_SLOTS);
+        assert_eq!(poses[0].x, 1);
+        assert_eq!(poses[254].x, 255);
     }
 }

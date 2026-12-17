@@ -1,13 +1,12 @@
-//! Per-recipient deltas for ordered JSON rows on a reliable socket.
+//! Per-recipient deltas for ordered rows on a reliable socket.
 //! Filter private fields and audience BEFORE encoding. Drop on failed writes.
-use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::Serialize;
 use serde_json::{json, Value};
 
 use std::io::Write;
 use std::sync::Arc;
 
-/// Count compact JSON bytes without allocating the serialized string.
+/// Count MessagePack bytes without allocating the serialized string.
 struct ByteCount(usize);
 impl Write for ByteCount {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -18,9 +17,9 @@ impl Write for ByteCount {
         Ok(())
     }
 }
-fn json_len(value: &impl Serialize) -> usize {
+fn wire_len(value: &impl Serialize) -> usize {
     let mut n = ByteCount(0);
-    match serde_json::to_writer(&mut n, value) {
+    match rmp_serde::encode::write_named(&mut n, value) {
         Ok(()) => n.0,
         Err(_) => usize::MAX,
     }
@@ -218,6 +217,54 @@ fn vector_delta(a: &Value, b: &Value, slot: u32, out: &mut Vec<u8>) -> bool {
     true
 }
 
+/// Encoded snapshot or delta frame, keeping compact binary vector deltas
+/// out of JSON until final wire serialization.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RowPacket {
+    pub body: Value,
+    pub vectors: Option<(usize, Vec<u8>)>,
+}
+
+impl<I: serde_json::value::Index> std::ops::Index<I> for RowPacket {
+    type Output = Value;
+
+    fn index(&self, index: I) -> &Self::Output {
+        &self.body[index]
+    }
+}
+
+struct RawBytes<'a>(&'a [u8]);
+
+impl Serialize for RawBytes<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(self.0)
+    }
+}
+
+impl Serialize for RowPacket {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let Some(map) = self.body.as_object() else {
+            return Err(serde::ser::Error::custom("RowPacket body must be an object"));
+        };
+        let has_vectors = self.vectors.is_some();
+        let skip_body_vectors = has_vectors && map.contains_key("vectors");
+        let mut out = serializer.serialize_map(Some(
+            map.len() - usize::from(skip_body_vectors) + usize::from(has_vectors),
+        ))?;
+        for (key, value) in map {
+            if skip_body_vectors && key == "vectors" {
+                continue;
+            }
+            out.serialize_entry(key, value)?;
+        }
+        if let Some((column, bytes)) = &self.vectors {
+            out.serialize_entry("vectors", &(*column, RawBytes(bytes), "xor1"))?;
+        }
+        out.end()
+    }
+}
+
 pub struct RowStream<F = Value> {
     pub(crate) revision: u32,
     pub(crate) rows: Vec<Vec<F>>,
@@ -233,7 +280,7 @@ impl<F> Default for RowStream<F> {
 impl RowStream {
     /// Column zero is a unique unsigned 32-bit ID. Membership edits precede field patches.
     /// Reordering retained rows or changing their width resets the baseline. Null is an ordinary value.
-    pub fn encode(&mut self, rows: Vec<Vec<Value>>) -> Result<Value, &'static str> {
+    pub fn encode(&mut self, rows: Vec<Vec<Value>>) -> Result<RowPacket, &'static str> {
         self.encode_inner(rows, None).map(|v| v.0)
     }
     /// Negotiate with the decoder first. A negative column replaces one
@@ -242,7 +289,7 @@ impl RowStream {
         &mut self,
         rows: Vec<Vec<Value>>,
         column: usize,
-    ) -> Result<Value, &'static str> {
+    ) -> Result<RowPacket, &'static str> {
         self.encode_inner(rows, Some(column)).map(|v| v.0)
     }
 }
@@ -251,7 +298,7 @@ impl<F> RowStream<F> {
         &mut self,
         rows: Vec<Vec<F>>,
         components: Option<usize>,
-    ) -> Result<(Value, Self), &'static str>
+    ) -> Result<(RowPacket, Self), &'static str>
     where
         F: Column + Clone,
     {
@@ -265,7 +312,7 @@ impl<F> RowStream<F> {
         mut rows: Vec<Vec<F>>,
         components: Option<usize>,
         reuse: bool,
-    ) -> Result<(Value, Self), &'static str>
+    ) -> Result<(RowPacket, Self), &'static str>
     where
         F: Column + Clone,
     {
@@ -291,7 +338,13 @@ impl<F> RowStream<F> {
                 std::mem::swap(new, old);
             }
             let previous = std::mem::replace(self, Self { rows, revision });
-            return Ok((json!({"rev":revision,"patch":[]}), previous));
+            return Ok((
+                RowPacket {
+                    body: json!({"rev": revision, "patch": []}),
+                    vectors: None,
+                },
+                previous,
+            ));
         }
         // Equal ID columns inherit the validated baseline's uniqueness.
         let changed = !sparse
@@ -398,30 +451,37 @@ impl<F> RowStream<F> {
             retained.for_each(drop);
         }
         let message = if reset || (changed && added.len() == rows.len()) {
-            json!({"rev":revision,"rows":rows})
-        } else {
-            let mut packet = json!({"rev":revision});
-            packet["patch"] = Value::Array(patches);
-            if !vectors.is_empty() {
-                packet["vectors"] = json!([components.unwrap(), STANDARD.encode(vectors), "xor1"]);
+            RowPacket {
+                body: json!({"rev": revision, "rows": rows}),
+                vectors: None,
             }
+        } else {
+            let mut body = json!({"rev": revision});
+            body["patch"] = Value::Array(patches);
             if changed {
-                packet["remove"] = json!(removed);
-                packet["insert"] = json!(added);
-                // Compare encodings by counting bytes; materialize full only if smaller.
-                if removed.len() > rows.len() {
-                    #[derive(Serialize)]
-                    struct Full<'a, C: Serialize> {
-                        rev: u32,
-                        rows: &'a [Vec<C>],
-                    }
-                    let full = Full {
-                        rev: revision,
-                        rows: &rows,
+                body["remove"] = json!(removed);
+                body["insert"] = json!(added);
+            }
+            let mut packet = RowPacket {
+                body,
+                vectors: (!vectors.is_empty()).then(|| (components.unwrap(), vectors)),
+            };
+            // Compare encodings by counting bytes; materialize full only if smaller.
+            if changed && removed.len() > rows.len() {
+                #[derive(Serialize)]
+                struct Full<'a, C: Serialize> {
+                    rev: u32,
+                    rows: &'a [Vec<C>],
+                }
+                let full = Full {
+                    rev: revision,
+                    rows: &rows,
+                };
+                if wire_len(&full) < wire_len(&packet) {
+                    packet = RowPacket {
+                        body: json!({"rev": revision, "rows": rows}),
+                        vectors: None,
                     };
-                    if json_len(&full) < json_len(&packet) {
-                        packet = json!({"rev":revision,"rows":rows});
-                    }
                 }
             }
             packet
@@ -456,11 +516,79 @@ mod tests {
         rows[4][1] = json!([0, 2, 0]);
         rows[4][2] = Value::Null;
         let packet = s.encode_components(rows, 1).unwrap();
-        assert_eq!(
-            packet["vectors"],
-            json!([1, "AAUAAMA/AAAAwAICAACAQAICAAAAQA==", "xor1"])
-        );
+        let expected_vectors = vec![
+            0x00, 0x05, 0x00, 0x00, 0xc0, 0x3f, 0x00, 0x00, 0x00, 0xc0, 0x02, 0x02, 0x00, 0x00,
+            0x80, 0x40, 0x02, 0x02, 0x00, 0x00, 0x00, 0x40,
+        ];
+        assert_eq!(packet.vectors, Some((1, expected_vectors.clone())));
         assert_eq!(packet["patch"], json!([[3, -1, [1, 0.1]], [4, 2, null]]));
+
+        let wire = rmp_serde::to_vec_named(&packet).unwrap();
+        let mut needle = vec![0xa7];
+        needle.extend_from_slice(b"vectors");
+        needle.extend_from_slice(&[0x93, 0x01, 0xc4, expected_vectors.len() as u8]);
+        needle.extend_from_slice(&expected_vectors);
+        needle.extend_from_slice(&[0xa4, b'x', b'o', b'r', b'1']);
+        assert!(wire.windows(needle.len()).any(|w| w == needle));
+
+        struct BinCheck(Vec<u8>);
+        impl<'de> serde::Deserialize<'de> for BinCheck {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                struct BinVisitor;
+                impl serde::de::Visitor<'_> for BinVisitor {
+                    type Value = BinCheck;
+                    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                        f.write_str("msgpack bin")
+                    }
+                    fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                        Ok(BinCheck(v.to_vec()))
+                    }
+                    fn visit_byte_buf<E: serde::de::Error>(
+                        self,
+                        v: Vec<u8>,
+                    ) -> Result<Self::Value, E> {
+                        Ok(BinCheck(v))
+                    }
+                }
+                d.deserialize_bytes(BinVisitor)
+            }
+        }
+        #[derive(serde::Deserialize)]
+        struct WirePacket {
+            rev: u32,
+            patch: Value,
+            vectors: (usize, BinCheck, String),
+        }
+        let decoded: WirePacket = rmp_serde::from_slice(&wire).unwrap();
+        assert_eq!(decoded.rev, 2);
+        assert_eq!(decoded.patch, json!([[3, -1, [1, 0.1]], [4, 2, null]]));
+        assert_eq!(decoded.vectors.0, 1);
+        assert_eq!(decoded.vectors.1 .0, expected_vectors);
+        assert_eq!(decoded.vectors.2, "xor1");
+
+        let restored = s
+            .encode_components(
+                (0..8)
+                    .map(|i| vec![json!(i), json!([0, 0, 0]), json!(true)])
+                    .collect(),
+                1,
+            )
+            .unwrap();
+        assert!(restored.vectors.is_some());
+        let plain = s.encode_components(s.rows.clone(), 1).unwrap();
+        assert_eq!(plain.vectors, None);
+        let plain_map: std::collections::BTreeMap<String, Value> =
+            rmp_serde::from_slice(&rmp_serde::to_vec_named(&plain).unwrap()).unwrap();
+        assert!(!plain_map.contains_key("vectors"));
+        assert_eq!(plain_map["rev"], json!(4));
+
+        assert!(
+            rmp_serde::to_vec_named(&RowPacket {
+                body: json!([1, 2]),
+                vectors: None,
+            })
+            .is_err()
+        );
     }
     #[test]
     fn exact_motion_trace() {
@@ -531,12 +659,18 @@ mod tests {
             .unwrap();
         assert_eq!(
             delta,
-            json!({"rev":2,"remove":[0,3],"insert":[[1,row(3,0)]],"patch":[[2,-1,[0,9]]]})
+            RowPacket {
+                body: json!({"rev":2,"remove":[0,3],"insert":[[1,row(3,0)]],"patch":[[2,-1,[0,9]]]}),
+                vectors: None,
+            }
         );
         assert_eq!(
             s.encode_components(vec![row(2, 0), row(3, 0), row(4, 9)], 1)
                 .unwrap(),
-            json!({"rev":3,"patch":[]})
+            RowPacket {
+                body: json!({"rev":3,"patch":[]}),
+                vectors: None,
+            }
         );
     }
     #[test]
@@ -548,37 +682,58 @@ mod tests {
         ];
         assert_eq!(
             stream.encode(rows.clone()).unwrap(),
-            json!({"rev":1,"rows":rows})
+            RowPacket {
+                body: json!({"rev":1,"rows":rows}),
+                vectors: None,
+            }
         );
         assert_eq!(
             stream.encode(rows.clone()).unwrap(),
-            json!({"rev":2,"patch":[]})
+            RowPacket {
+                body: json!({"rev":2,"patch":[]}),
+                vectors: None,
+            }
         );
         rows[0][1] = json!([2, 3]);
         rows[0][2] = Value::Null;
         assert_eq!(
             stream.encode(rows.clone()).unwrap(),
-            json!({"rev":3,"patch":[[0,1,[2,3],2,null]]})
+            RowPacket {
+                body: json!({"rev":3,"patch":[[0,1,[2,3],2,null]]}),
+                vectors: None,
+            }
         );
         assert!(stream.encode(vec![rows[0].clone(); 2]).is_err());
         rows.reverse();
         assert_eq!(
             stream.encode(rows.clone()).unwrap(),
-            json!({"rev":4,"rows":rows})
+            RowPacket {
+                body: json!({"rev":4,"rows":rows}),
+                vectors: None,
+            }
         );
         rows.pop();
         assert_eq!(
             stream.encode(rows.clone()).unwrap(),
-            json!({"rev":5,"remove":[1],"insert":[],"patch":[]})
+            RowPacket {
+                body: json!({"rev":5,"remove":[1],"insert":[],"patch":[]}),
+                vectors: None,
+            }
         );
         assert_eq!(
             RowStream::default().encode(rows.clone()).unwrap(),
-            json!({"rev":1,"rows":rows})
+            RowPacket {
+                body: json!({"rev":1,"rows":rows}),
+                vectors: None,
+            }
         );
         stream.revision = u32::MAX;
         assert_eq!(
             stream.encode(rows.clone()).unwrap(),
-            json!({"rev":0,"rows":rows})
+            RowPacket {
+                body: json!({"rev":0,"rows":rows}),
+                vectors: None,
+            }
         );
     }
     #[test]
@@ -592,7 +747,10 @@ mod tests {
         let (packet, previous) = s.encode_snapshot(sparse, None, true).unwrap();
         assert_eq!(
             packet,
-            json!({"rev":2,"patch":[[2,1,99],[40,1,7]]})
+            RowPacket {
+                body: json!({"rev":2,"patch":[[2,1,99],[40,1,7]]}),
+                vectors: None,
+            }
         );
         assert_eq!(previous.rows.iter().filter(|r| r.is_empty()).count(), 46);
         assert_eq!(previous.rows[2], vec![json!(2), json!(6)]);
@@ -600,7 +758,13 @@ mod tests {
         assert_eq!(s.rows[0][1], json!(0));
         let idle: Vec<_> = (0..48).map(|_| Vec::new()).collect();
         let (quiet, roll) = s.encode_snapshot(idle, None, true).unwrap();
-        assert_eq!(quiet, json!({"rev":3,"patch":[]}));
+        assert_eq!(
+            quiet,
+            RowPacket {
+                body: json!({"rev":3,"patch":[]}),
+                vectors: None,
+            }
+        );
         assert!(roll.rows.iter().all(Vec::is_empty));
         assert_eq!(s.rows[40][1], json!(7));
     }
@@ -613,7 +777,13 @@ mod tests {
         s.encode(many).unwrap();
         let few = vec![vec![json!(0), json!("payload".repeat(4))]];
         let packet = s.encode(few.clone()).unwrap();
-        assert_eq!(packet, json!({"rev":2,"rows":few}));
+        assert_eq!(
+            packet,
+            RowPacket {
+                body: json!({"rev":2,"rows":few}),
+                vectors: None,
+            }
+        );
 
         let mut s = RowStream::default();
         let rows: Vec<_> = (0..6).map(|i| vec![json!(i), json!(0)]).collect();
@@ -622,7 +792,10 @@ mod tests {
         let packet = s.encode(kept).unwrap();
         assert_eq!(
             packet,
-            json!({"rev":2,"remove":[5],"insert":[],"patch":[]})
+            RowPacket {
+                body: json!({"rev":2,"remove":[5],"insert":[],"patch":[]}),
+                vectors: None,
+            }
         );
     }
 }
