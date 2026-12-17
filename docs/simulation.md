@@ -25,15 +25,31 @@ on the server timeline. Position is in metres, velocity in metres per second,
 rotation a unit XYZW quaternion and angular velocity in world radians per second.
 
 ```js
-import {bodyStream} from '@mauri-labs/multiplayer-sdk/bodies'
+import {bodyStream, decodeBodyFrame} from '@mauri-labs/multiplayer-sdk/bodies'
 const stream = bodyStream(generation, 500)
-stream.accept(frame, performance.now())
+stream.accept(decodeBodyFrame(bytes, 500), performance.now())
 const now = serverClock.now()
 if (now !== undefined) {
   const time = held ? avatarDisplayTime : now - stream.delayMs()
   draw(stream.sample(id, time))
 }
 ```
+
+Use Rust `BodyFrame::pack(limit)` once per publication when the generation,
+sequence and **authorized** body list are identical. Reuse its immutable bytes across
+these receivers. Validate the expected generation separately at the connection
+boundary. MessagePack transports the result as one binary field. The JSON fixture
+describes the decoded object.
+
+All integers and floats use little-endian order. The 26-byte header contains
+generation and sequence (u32), tick and timeMs (u64, at most 2⁵³−1), then count
+(u16). Each record has id (u32), flags (u8), optional owner (u32), position (3 f32),
+rotation (4 f32), optional linear velocity (3 f32) and optional angular velocity
+(3 f32). Bits 0 through 5 mean contact, supported, sleeping, owner present,
+linear present, angular present. Bits 6 and 7 must be zero. Absent velocities
+are zero. A body occupies 33 to 61 bytes. No quantization is applied.
+The decoder rejects duplicate IDs, nonfinite motion, invalid orientations,
+out-of-budget counts, truncation and trailing data before updating the stream.
 
 Remove the visual when sample returns undefined. Reset on generation change.
 Omitted IDs leave interest immediately. A host using sparse deltas must first

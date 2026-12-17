@@ -135,6 +135,12 @@ disconnect. Never log raw packets containing credentials or private fields.
 
 Presence hosts may negotiate ActionFrame<F,A> in the welcome message. Wrap the existing frame and game-specific intent or receipt only after negotiation. The browser helpers in sdk/browser/action-frame.js preserve the inner row codec. Rooms::update_checked applies a host predicate to signals, invitations and both actors at acceptance. Decline and release remain available. Validate or replace movement with Input::set_pose before calling it. The SDK does not infer terrain or trust client permissions.
 
+### Scene handles from row snapshots
+
+Import `createSceneReplica` from `@mauri-labs/multiplayer-sdk/scene`. Supply a row projection returning `{owner, properties}`, an explicit property allowlist and callbacks to create, update and remove game handles. The replica uses the existing row stream. Apply decoded protocol-1 snapshots and deltas with `apply(packet, epoch)`. Call `reconnect(nextEpoch)` when the connection changes. Wait for a full snapshot and `baselineReady` before local writes.
+
+`writeLocal` is a client-side convenience for locally owned objects. The host still validates commands, ownership and visibility before sending any rows. The projection cannot hide data that has already been transmitted. Release handles with `dispose()`. See the [declarations](sdk/browser/scene.d.ts) and [lifecycle tests](sdk/browser/scene.test.js).
+
 ### Continuous presence worlds
 
 Configure a public namespace with `Rooms::with_spatial_world(name, Interest { cell_size, near, enter, leave, far_interval })` before admission. Other namespaces keep bounded instances. Use authenticated `join_unique` and one `cells::Subscription` per socket with `Rooms::subscribed`. A visit keeps its ID when moving between cells. IDs in spatial mode are unique for the process lifetime and exact in float32. Rotate the world epoch before exhausting 16,777,215 admissions. Never persist a visit ID as an account identity.
