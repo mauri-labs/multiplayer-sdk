@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { WireCodec } from "./match-v1.js";
 import { GRID_SCHEMA, validInput } from "./grid.js";
-import { peerRoom } from "./peer-room.js";
+import { peerRoom, peerClock } from "./peer-room.js";
 
 const ROOM = "room-peer", RELEASE = "rel-peer";
 const PERIOD = 1000 / 60;
@@ -335,3 +335,49 @@ test("source stays local: no polling, sockets, or game titles", () => {
   assert.match(src, /from "\.\/match-v1\.js"/);
   assert.match(src, /GRID_SCHEMA/);
 });
+
+test("a shared invitation fills only guest seats and the stronger peer orders known inputs", t => {
+  const clock = fakeClock()
+  useClock(t, clock)
+  const tickets = ticketsFor(3)
+  const room = peerRoom({ count:3, room:ROOM, release:RELEASE, tickets, sharedTicket:"share" })
+  t.after(()=>room.stop())
+  const host=player(room,{local:true}), guest=player(room), other=player(room)
+  host.auth(tickets[0]);guest.auth("share");other.auth("share")
+  assert.equal(guest.messages()[1].seat,1)
+  assert.equal(other.messages()[1].seat,2)
+  const extra=player(room);extra.auth("share");assert.equal(extra.closed,1)
+  const signal=(p,msg)=>p.conn.receive(p.codec.encode({type:"signal",...msg}))
+  for (const [p,seq] of [[host,45],[guest,8],[other,40]])signal(p,{signal:"ready",seq})
+  assert.equal(host.messages().at(-1).seat,1)
+  host.input(1)
+  clock.advance(17)
+  assert.equal(host.states().length,0)
+  const step = {signal:"step",tick:1,view:{axes:[1,0,0]}}
+  signal(other,step);assert.equal(host.states().length,0)
+  signal(guest,step)
+  assert.deepEqual(host.states()[0].view.axes.slice(0,4),[10,20,0,0])
+  clock.advance(720)
+  assert.equal(host.states()[1].tick,2)
+  signal(guest,{...step,tick:3})
+  assert.equal(host.states().length,2)
+})
+
+test("guest advances only after the complete input frontier and stops on revocation", t => {
+  const clock = fakeClock()
+  useClock(t, clock)
+  const steps = []
+  const guest = peerClock({count:2,send:msg=>steps.push(msg)})
+  guest.lead(4)
+  assert(guest.controls(1,0))
+  clock.advance(100)
+  assert.equal(steps.length,0)
+  assert(guest.controls(0,4))
+  assert.equal(guest.controls(0,7),false)
+  clock.advance(18)
+  assert.deepEqual(steps[0].view.axes,[4,0])
+  assert.equal(steps[0].tick,5)
+  guest.stop()
+  clock.advance(100)
+  assert.equal(steps.length,1)
+})

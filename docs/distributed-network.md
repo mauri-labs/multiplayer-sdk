@@ -10,14 +10,14 @@ and a million in one crowd are three different workloads.
 
 ## Standalone peer host
 
-Use [peerRoom](../sdk/browser/peer-room.js) for a dedicated unrated session on a player device without a coordinator. Supply one unique grant per seat, bind seat zero locally and carry Protobuf v1 over an authenticated channel such as a pinned TLS WebSocket. Validate the pinned release and schema before accepting the assigned seat. Send ready after loading. The owner sequences 60 Hz frames only once every participant is ready. Disconnecting an admitted seat closes this session. No results are authoritative. Discovery records contain no admission grants.
+Use [peerRoom](../sdk/browser/peer-room.js) for a dedicated unrated session on a player device without a coordinator. Supply unique internal seat grants and an optional shared invitation for the remaining seats, bind seat zero locally and carry Protobuf v1 over an authenticated channel such as a pinned TLS WebSocket. Validate the pinned release and schema before accepting the assigned seat. Send ready after loading. The creator holds the initial clock. Before the first 60 Hz step each ready participant may submit a measured cost. A faster guest orders input versions at a shared tick. The creator validates them against bounded histories and reclaims the clock on a stale lease or invalid step. The original endpoint must remain online. Disconnecting an admitted seat closes this session. No results are authoritative. Discovery records contain no admission grants.
 
 ## Unrated group delivery
 
 Use the browser `./distributed` entry. The two-seat topology uses
 `connectDuel` with player ordering. For 3–8 seats use [connectGrid](../sdk/browser/grid.js)
-with an elected player clock or Arena fallback. Both paths require an unrated room and explicit
-agreement of every participant before SDP or ICE exchange. Configure
+with an elected player clock or Arena fallback. Both paths require an unrated room and matching direct
+route selections at every seat before SDP or ICE exchange. Configure
 `validateIceConfig` for short-lived ICE credentials. Never ship the TURN
 shared secret. An invalid relay-only policy must not open a direct route.
 
@@ -155,8 +155,7 @@ branches are never merged.
 
 ### Consented peer transport
 
-Set `direct: true` only after approval for an unrated mode (including random matching) and separate
-consent from the local player to share network addresses. The default is false.
+Set `direct: true` only after approval for an unrated mode (including random matching) and when the selected route is direct. An approved game may preselect direct without a second prompt. Without a route selection the underlying SDK stays off.
 The adapter advertises `ready-direct` only when RTC is supported. It creates
 no RTCPeerConnection until Arena confirms both seats opted in. Arena forwards
 only seat-scoped SDP and ICE signals. No external ICE servers are configured

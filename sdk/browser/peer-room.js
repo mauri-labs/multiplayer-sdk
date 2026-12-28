@@ -50,7 +50,7 @@ function copyAxes(held, count) {
   return held.slice(0, 4 * count);
 }
 
-export function peerRoom({ count, release, room, tickets, onEnd } = {}) {
+export function peerRoom({ count, release, room, tickets, sharedTicket, onStart, onEnd } = {}) {
   if (!validCount(count) || !validId(release) || !validId(room) || !Array.isArray(tickets) ||
       tickets.length !== count || (onEnd != null && typeof onEnd !== "function"))
     throw TypeError("Invalid peer room");
@@ -58,13 +58,58 @@ export function peerRoom({ count, release, room, tickets, onEnd } = {}) {
     if (!validTicket(ticket)) throw TypeError("Invalid peer room");
     return ticket;
   });
+  if (sharedTicket !== undefined && (!validTicket(sharedTicket) || grants.includes(sharedTicket))) throw TypeError("Invalid shared grant");
   if (new Set(grants).size !== count) throw TypeError("Invalid peer room");
 
   const seats = Array(count).fill(null);
   const held = Array(4 * count).fill(0);
   const live = new Set();
   let ended = false, started = false, tick = 0;
-  let startTimer;
+  let startTimer, lease, owner = 0, since, lastStep;
+  // The admission endpoint stays fixed. Only the elected clock can sequence
+  // commands. Per-seat version queues fence stale or fabricated inputs.
+  const changes = Array.from({ length: count }, () => []);
+  function leaseClock() {
+    clearTimeout(lease);
+    lease = setTimeout(reclaim, 700);
+  }
+  function announce() {
+    for (const conn of seats) {
+      if (!transmit(conn, {type:"signal",signal:"owner",seat:owner,tick})) return finish();
+    }
+  }
+  function reclaim() {
+    if (ended || !owner) return;
+    owner = 0;
+    clearTimeout(lease);
+    announce();
+    if (!ended) clock.start();
+  }
+  function forward(seat) {
+    const axes = held.slice(seat * 4, seat * 4 + 4);
+    const version = seats[seat].seq;
+    const queue = changes[seat];
+    if (queue.length >= 96) return reclaim();
+    queue.push({ version, axes });
+    if (!transmit(seats[owner], {type:"signal", signal:"controls",seat,seq:version,view:{axes}})) reclaim();
+  }
+  function delegated(message) {
+    const versions = message.view?.axes;
+    const now = performance.now();
+    if (message.tick !== tick + 1 || !Array.isArray(versions) || versions.length !== count ||
+        message.tick > (now - since) * 0.060 + 5 || now - lastStep > 700) return reclaim();
+    const axes = [];
+    for (let i = 0; i < count; i++) {
+      const queue = changes[i];
+      const index = queue.findIndex(v => v.version === versions[i]);
+      if (index < 0) return reclaim();
+      queue.splice(0, index);
+      axes.push(...queue[0].axes);
+    }
+    lastStep = now;
+    leaseClock();
+    publish(axes);
+  }
 
   const clock = duelClock(publish);
 
@@ -114,6 +159,7 @@ export function peerRoom({ count, release, room, tickets, onEnd } = {}) {
     if (ended) return;
     ended = true;
     clock.stop();
+    clearTimeout(lease);
     clearStart();
     for (const conn of [...live]) drop(conn, true);
     try { onEnd?.(); } catch {}
@@ -144,7 +190,19 @@ export function peerRoom({ count, release, room, tickets, onEnd } = {}) {
     }
     started = true;
     clearStart();
-    clock.start();
+    try { onStart?.(); } catch { return finish(); }
+    if (seats[0].cost) {
+      for (let i = 1; i < count; i++) {
+        const candidate = seats[i].cost;
+        if (candidate && candidate + 3 < seats[owner].cost && candidate < seats[owner].cost * 0.85) owner = i;
+      }
+      announce();
+      if (ended) return;
+    }
+    if (!owner) return clock.start();
+    since = lastStep = performance.now();
+    leaseClock();
+    for (let i = 0; i < count && owner; i++) forward(i);
   }
 
   function noteFrame(conn) {
@@ -155,7 +213,7 @@ export function peerRoom({ count, release, room, tickets, onEnd } = {}) {
         conn.frames = 0;
       }, FRAME_WINDOW_MS);
     }
-    return conn.frames <= MAX_FRAMES;
+    return conn.frames <= MAX_FRAMES + (owner && conn.seat === owner ? 75 : 0);
   }
 
   function applyInput(conn, message) {
@@ -165,6 +223,7 @@ export function peerRoom({ count, release, room, tickets, onEnd } = {}) {
     conn.seq = seq;
     const p = message.payload;
     held.splice(4 * conn.seat, 4, p.steer, p.gas, p.brake, p.hand);
+    if (owner) forward(conn.seat);
   }
 
   function handle(conn, raw) {
@@ -191,7 +250,9 @@ export function peerRoom({ count, release, room, tickets, onEnd } = {}) {
         reject(conn);
         return;
       }
-      const seat = grants.indexOf(message.ticket);
+      const seat = message.ticket === sharedTicket && !conn.local
+        ? seats.findIndex((v, i) => i > 0 && v === null)
+        : grants.indexOf(message.ticket);
       if (seat < 0 || seats[seat] || (seat === 0 && conn.local !== true)) {
         reject(conn);
         return;
@@ -203,9 +264,21 @@ export function peerRoom({ count, release, room, tickets, onEnd } = {}) {
       finish();
       return;
     }
+    if (!conn.ready && message.type === "signal" && message.signal === "sample" && !conn.sampled) {
+      conn.sampled = true;
+      if (!transmit(conn,{type:"signal",signal:"sample",reason:"0".repeat(8192)})) finish();
+      return;
+    }
     if (message.type === "signal" && message.signal === "ready") {
+      if (conn.ready) return;
+      if (Number.isSafeInteger(message.seq) && message.seq > 0 && message.seq <= 10000)
+        conn.cost = message.seq;
       conn.ready = true;
       maybeStart();
+      return;
+    }
+    if (message.type === "signal" && message.signal === "step") {
+      if (owner && conn.seat === owner) delegated(message);
       return;
     }
     if (message.type === "input") {
@@ -217,14 +290,14 @@ export function peerRoom({ count, release, room, tickets, onEnd } = {}) {
     }
   }
 
-  function publish() {
+  function publish(ordered) {
     if (ended || !started) return false;
     if (tick >= MAX_TICK) {
       finish();
       return false;
     }
     tick++;
-    const axes = copyAxes(held, count);
+    const axes = ordered ?? copyAxes(held, count);
     const packet = { type: "state", matchId: room, tick, seq: tick, view: { axes } };
     for (let i = 0; i < count; i++) {
       const conn = seats[i];
@@ -289,5 +362,34 @@ export function peerRoom({ count, release, room, tickets, onEnd } = {}) {
       return api;
     },
     stop() { finish(); },
+  };
+}
+
+// Guest clock. Each step selects the last received version for every seat.
+// No guest can supply a replacement input for another seat.
+export function peerClock({count, send, scheduler}) {
+  if (!validCount(count) || typeof send !== "function") throw TypeError("Invalid peer clock");
+  const versions = Array(count).fill(null);
+  let tick = 0, active = false;
+  const clock = duelClock(() => {
+    send({type:"signal", signal:"step", tick:++tick, view:{axes:versions.slice()}});
+    return active;
+  },scheduler);
+  return {
+    lead(cursor) {
+      clock.stop();
+      versions.fill(null);
+      tick = cursor;
+      active = true;
+    },
+    controls(seat, version) {
+      if (!active || !Number.isSafeInteger(seat) || seat < 0 || seat >= count ||
+          !Number.isSafeInteger(version) || version < 0 || version > 0x7fffffff ||
+          (versions[seat] !== null && version !== versions[seat]+1)) return false;
+      versions[seat] = version;
+      if (!versions.includes(null)) clock.start();
+      return true;
+    },
+    stop() { active = false; clock.stop(); },
   };
 }
