@@ -894,8 +894,9 @@ mod native {
                 }
                 SignalEvent::Route(kind) => {
                     self.route_direct = kind == RouteKind::Direct;
-                    self.heartbeat = self
-                        .route_direct
+                    // Only full meshes have silent non-owner edges. On a
+                    // two-seat channel the browser expects game frames only.
+                    self.heartbeat = (self.route_direct && self.mesh.is_some())
                         .then(|| tokio::time::Instant::now() + KEEPALIVE_INTERVAL);
                     if self.route_direct {
                         if let Some(mesh) = &self.mesh {

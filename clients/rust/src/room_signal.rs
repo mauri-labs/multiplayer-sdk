@@ -1595,6 +1595,12 @@ impl SignalSession {
 
     fn collect_events(&mut self) -> Result<(), SignalError> {
         for event in self.signal.drain_events() {
+            // Browser guests send controls on change only. A constant input
+            // is not evidence of disconnection. Live sockets and ICE deliver
+            // explicit close/failure events, including transport timeouts.
+            if matches!(event, SignalEvent::Route(_)) && self.config.count == 2 {
+                self.signal.clock.detach_peer();
+            }
             self.events.try_push(event).map_err(SignalError::from)?;
         }
         Ok(())
