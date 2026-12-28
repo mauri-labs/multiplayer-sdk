@@ -402,3 +402,19 @@ onstate callback handles independent snapshots from try_state and must reject
 stale simulation ticks. Keep reliable checkpoints for loss repair. See
 sdk/browser/transport.test.js and the server transport typed-frame tests for
 focused coverage of encode, decode and rejection paths.
+
+### Internet introductions for standalone rooms
+
+Use `connectRoom` with an explicit WSS endpoint scoped to one release and
+room, a random v4 UUID ticket in a private invitation, and STUN servers chosen
+by the caller. Use its returned grant for match admission. The server adapter
+owns TLS, origin and path checks and connects binary messages to one
+`rendezvousBroker` per room. Never record tickets, candidates or payloads.
+The room expires after five minutes of waiting or 35 minutes total.
+
+Two players try a reliable WebRTC channel first. Both peers must confirm the
+channel before game traffic switches to it. Otherwise the socket forwards
+opaque frames. For 3–8 players, pass the socket via `connectGrid.socketFactory`
+with standalone and direct enabled. The full mesh releases the introduction
+connections and supports a departing creator. Forwarding needs the creator
+and the service until the end. Standalone sessions grant no rewards.
