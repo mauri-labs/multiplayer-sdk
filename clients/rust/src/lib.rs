@@ -212,3 +212,27 @@ mod tests {
         assert_eq!(s.receive(&again).unwrap().resend, vec![retained]);
     }
 }
+
+/// Pure 2–8 seat match sequencer. Native and wasm; no transport feature.
+pub mod room_sequencer;
+
+#[cfg(feature = "native-rooms")]
+mod room_clock;
+#[cfg(feature = "native-rooms")]
+mod room_transport;
+#[cfg(feature = "native-rooms")]
+mod room_lan;
+#[cfg(feature = "native-rooms")]
+mod room_lan_host;
+#[cfg(feature = "native-rooms")]
+mod room_mesh;
+#[cfg(feature = "native-rooms")]
+mod room_signal;
+#[cfg(feature = "arena-protobuf")]
+mod room_arena;
+
+/// Event-driven native room runtime. One session API for Internet, LAN, mesh, and Arena.
+#[cfg(any(feature = "native-rooms", feature = "arena-protobuf"))]
+pub mod rooms;
+#[cfg(any(feature = "native-rooms", feature = "arena-protobuf"))]
+pub use rooms::{RoomCommand, RoomError, RoomEvent, RoomKind, RoomPhase, RoomSession};

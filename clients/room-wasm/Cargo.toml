@@ -1,0 +1,14 @@
+[package]
+name = "room-wasm"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Opt-in WebAssembly boundary for the shared 2–8 seat room sequencer"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+multiplayer-client = { path = "../rust", default-features = false }
+wasm-bindgen = "=0.2.108"
