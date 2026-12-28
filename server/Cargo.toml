@@ -39,3 +39,7 @@ features=["ws"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc="0.2"
+
+[[example]]
+name = "match_loopback"
+required-features = ["transport"]

@@ -7,7 +7,7 @@ use std::{
     io::{self, Read, Write},
     path::PathBuf,
     process::Stdio,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -172,10 +172,45 @@ pub struct Pool {
     #[cfg(feature = "remote")]
     remote: Vec<crate::remote::Lane>,
     counters: [AtomicU64; 6],
+    simulation: [AtomicU64; 7],
     program: PathBuf,
     argument: String,
     lanes: Vec<Mutex<Option<(Channel, crate::dictionary::Dictionary)>>>,
     deadline: Duration,
+}
+struct SimulationSample<'a> {
+    pool: &'a Pool,
+    start: Instant,
+    open: bool,
+}
+impl SimulationSample<'_> {
+    fn new(pool: &Pool) -> SimulationSample<'_> {
+        SimulationSample {
+            pool,
+            start: Instant::now(),
+            open: true,
+        }
+    }
+    fn close(&mut self) {
+        if self.open {
+            self.open = false;
+            self.pool.simulation_latency(self.start.elapsed());
+        }
+    }
+    fn success(&mut self, local: bool, request: usize, reply: usize) {
+        self.pool.simulation[0].fetch_add(request as u64, Relaxed);
+        self.pool.simulation[1].fetch_add(reply as u64, Relaxed);
+        self.pool.simulation[if local { 2 } else { 3 }].fetch_add(1, Relaxed);
+        self.close();
+    }
+}
+impl Drop for SimulationSample<'_> {
+    fn drop(&mut self) {
+        if self.open {
+            self.pool.simulation_failure();
+            self.close();
+        }
+    }
 }
 impl Pool {
     pub fn new(program: PathBuf, argument: &str, count: usize, deadline: Duration) -> Self {
@@ -184,6 +219,7 @@ impl Pool {
             remote: Vec::new(),
             routes: Default::default(),
             counters: Default::default(),
+            simulation: Default::default(),
             program,
             argument: argument.into(),
             lanes: (0..count).map(|_| Mutex::new(None)).collect(),
@@ -216,6 +252,23 @@ impl Pool {
         let [raw, packed, timeouts, errors, queued, replies] =
             self.counters.each_ref().map(|v| v.swap(0, Relaxed));
         serde_json::json!({"rawBytes":raw,"packedBytes":packed,"replyBytes":replies,"timeouts":timeouts,"queueTimeouts":queued,"errors":errors})
+    }
+    /// Simulation request/reply bytes, child exchanges, failures and latency.
+    /// Separate from delivery counters. No row content.
+    pub fn take_simulation_stats(&self) -> serde_json::Value {
+        let [request, reply, local, remote, failures, latency, samples] =
+            self.simulation.each_ref().map(|v| v.swap(0, Relaxed));
+        serde_json::json!({"requestBytes":request,"replyBytes":reply,"localExchanges":local,"remoteExchanges":remote,"failures":failures,"latencyMicros":latency,"latencySamples":samples})
+    }
+    fn simulation_failure(&self) {
+        self.simulation[4].fetch_add(1, Relaxed);
+    }
+    fn simulation_latency(&self, elapsed: Duration) {
+        self.simulation[5].fetch_add(
+            elapsed.as_micros().min(u128::from(u64::MAX)) as u64,
+            Relaxed,
+        );
+        self.simulation[6].fetch_add(1, Relaxed);
     }
     /// Number of distinct simulation owners for Stream::step. Repeating an
     /// endpoint adds transport capacity without changing its logical owner.
@@ -257,6 +310,7 @@ impl Pool {
         bytes: &[u8],
         ends: Option<&[usize]>,
     ) -> io::Result<Vec<u8>> {
+        let mut sample = ends.is_none().then(|| SimulationSample::new(self));
         let index = usize::try_from(worker)
             .ok()
             .and_then(|i| i.checked_sub(1))
@@ -334,7 +388,15 @@ impl Pool {
             self.counters[1].fetch_add(bytes.len() as u64, Relaxed);
             self.counters[5].fetch_add(result.len() as u64, Relaxed);
         }
+        let local = match &child {
+            Channel::Local(_) => true,
+            #[cfg(feature = "remote")]
+            Channel::Remote(_) => false,
+        };
         *lane = Some((child, dictionary));
+        if let Some(sample) = sample.as_mut() {
+            sample.success(local, raw, result.len());
+        }
         Ok(result)
     }
 }
@@ -396,24 +458,44 @@ impl<S: Clone + Serialize + DeserializeOwned, C: Clone + Serialize> Stream<S, C>
                 .rev()
                 .find(|i| i.sequence == sequence)?
                 .command;
-            let data = encode_named(&Step {
+            let data = match encode_named(&Step {
                 owner: candidate,
                 tick,
                 sequence,
                 state: self.state(),
                 input,
-            })
-            .ok()?;
+            }) {
+                Ok(data) => data,
+                Err(_) => {
+                    pool.simulation_failure();
+                    pool.simulation_latency(start.elapsed());
+                    return None;
+                }
+            };
             let reply = pool
                 .exchange(pool.routes.select(candidate.worker), &data, None)
                 .await
                 .ok()?;
-            let r: ResultFrame<S, R> = decode_exact(&reply).ok()?;
-            (r.owner == candidate && r.tick == tick && r.sequence == sequence).then_some(r)
+            let r: ResultFrame<S, R> = match decode_exact(&reply) {
+                Ok(r) => r,
+                Err(_) => {
+                    pool.simulation_failure();
+                    return None;
+                }
+            };
+            if r.owner == candidate && r.tick == tick && r.sequence == sequence {
+                Some(r)
+            } else {
+                pool.simulation_failure();
+                None
+            }
         };
         let reply = timeout(pool.deadline, remote).await.ok().flatten();
         let end = now.saturating_add(start.elapsed().as_millis() as u64);
         let failed = candidate.worker != 0 && (reply.is_none() || end >= deadline);
+        if candidate.worker != 0 && reply.is_some() && end >= deadline {
+            pool.simulation_failure();
+        }
         if failed {
             self.authority.recover(old, 0, end, self.cooldown).ok()?;
         } else if let Some(o) = offer {
@@ -581,5 +663,80 @@ mod tests {
         deep.extend(std::iter::repeat_n(0x91u8, MAX_IPC_DEPTH + 2));
         deep.push(0x00);
         assert!(decode_exact::<serde_json::Value>(&deep).is_err());
+    }
+    #[tokio::test]
+    async fn simulation_stats_ignore_local_steps_and_delivery() {
+        let pool = Pool::new(
+            "missing".into(),
+            "unused",
+            1,
+            Duration::from_millis(80),
+        );
+        let mut stream = Stream::new(8, 0, 500);
+        let local = stream.step(&pool, 0, 100, 2, add).await.unwrap();
+        assert_eq!(local.owner.worker, 0);
+        assert_eq!(local.result, 2);
+        let idle = pool.take_simulation_stats();
+        assert_eq!(idle["requestBytes"], 0);
+        assert_eq!(idle["replyBytes"], 0);
+        assert_eq!(idle["localExchanges"], 0);
+        assert_eq!(idle["remoteExchanges"], 0);
+        assert_eq!(idle["failures"], 0);
+        assert_eq!(idle["latencySamples"], 0);
+
+        let lane = pool.lanes[0].lock().await;
+        let err = pool.exchange_timed(1, b"test", &[]).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        drop(lane);
+        let delivery = pool.take_delivery_stats();
+        assert_eq!(delivery["queueTimeouts"], 1);
+        assert_eq!(delivery["timeouts"], 1);
+        let sim = pool.take_simulation_stats();
+        assert_eq!(sim["failures"], 0);
+        assert_eq!(sim["latencySamples"], 0);
+        assert_eq!(sim["requestBytes"], 0);
+    }
+    #[tokio::test]
+    async fn failed_remote_step_counts_simulation_failure_apart_from_delivery() {
+        let pool = Pool::new(
+            PathBuf::from("/missing-worker-executable"),
+            "",
+            1,
+            Duration::from_secs(1),
+        );
+        let mut stream = Stream::new(8, 0, 500);
+        let first = stream.step(&pool, 1, 100, 2, add).await.unwrap();
+        assert_eq!(first.failed_worker, Some(1));
+        assert_eq!(first.owner.worker, 0);
+        assert_eq!(first.result, 2);
+        let stats = pool.take_simulation_stats();
+        assert_eq!(stats["failures"], 1);
+        assert_eq!(stats["localExchanges"], 0);
+        assert_eq!(stats["remoteExchanges"], 0);
+        assert_eq!(stats["requestBytes"], 0);
+        assert_eq!(stats["replyBytes"], 0);
+        assert_eq!(stats["latencySamples"], 1);
+        let delivery = pool.take_delivery_stats();
+        assert_eq!(delivery["rawBytes"], 0);
+        assert_eq!(delivery["packedBytes"], 0);
+        assert_eq!(delivery["replyBytes"], 0);
+        assert_eq!(delivery["timeouts"], 0);
+        assert_eq!(delivery["queueTimeouts"], 0);
+        assert_eq!(delivery["errors"], 0);
+        assert_eq!(pool.take_simulation_stats()["failures"], 0);
+
+        let second = stream.step(&pool, 1, 101, 3, add).await.unwrap();
+        assert_eq!(second.failed_worker, None);
+        assert_eq!(second.result, 5);
+        let cooled = pool.take_simulation_stats();
+        assert_eq!(cooled["failures"], 0);
+        assert_eq!(cooled["localExchanges"], 0);
+        assert_eq!(cooled["latencySamples"], 0);
+
+        assert!(pool.exchange(1, b"step", None).await.is_err());
+        let again = pool.take_simulation_stats();
+        assert_eq!(again["failures"], 1);
+        assert_eq!(again["latencySamples"], 1);
+        assert_eq!(pool.take_delivery_stats()["errors"], 0);
     }
 }

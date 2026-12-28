@@ -4,6 +4,23 @@ Offer an explicit `arena.protobuf.v1` or `arena.json.v1` subprotocol on every We
 
 Use the [browser client](../sdk/browser/match-v1.js) for negotiation: `encoding: "auto"` (default) offers Protobuf then JSON, `encoding: "json"` offers only `arena.json.v1`, and `encoding: "protobuf"` offers only `arena.protobuf.v1` with no JSON downgrade for first-party clients. WT failures fall back to WebSocket with the same encoding choice. For a custom transport, create one JS WireCodec or Rust [arena_wire::Codec](../sdk/wire/src/lib.rs) per socket and call encode and decode in delivery order. Generate native bindings from [arena.proto](../sdk/wire/arena.proto) and the game schema below. The discarded experimental generic binary format is unsupported.
 
+## Optional private duel peer path
+
+The [two-seat adapter](distributed-network.md#consented-peer-transport) keeps
+Arena admission and generation control on Protobuf v1 WebSocket. Only after mutual
+opt-in does it exchange peer messages over DataChannel. Peer frames include
+the room ID and sender seat. Peer state frames carry a tick and signed
+integer array at View field 1. A control uses seq as the sender sequence,
+tick as earliest application tick and six integers (steer, gas, brake,
+hand, generation, kind). Kind 1 travels reliably and kind 2 is a fast
+unordered copy. A reliable step uses seq as the writer generation and ten
+integers (seat 0 axes, seat 1 axes, ACK 0, ACK 1). A reliable digest uses the writer generation, a multiple of 30 for the tick and one signed 32-bit value. An unordered advisory
+work result has no seq and one to sixteen integers. The authenticated
+WebSocket uses its own unchanged schema. Each packet is at most 1024 bytes. The
+[peer codec](../sdk/browser/duel-packets.js) rejects noncanonical frames and
+uses a separate fixed schema. This path accepts no admission or authority
+frames, schema updates, arbitrary JSON or scores.
+
 ## Connection sequence
 
 1. Send one Frame per binary message, or one JSON object per text message. Authenticate within five seconds using auth, ticket and protocol 1. Protocol 1 is the only Arena auth protocol: immutable modern sequenced input and nested state, independent of encoding.
@@ -109,3 +126,13 @@ Only the most recent unacknowledged target is retried after 100 ms of silence.
 On reconnection the last target is restored even after acknowledgement, using
 the new transport's sequence space. WebSocket and JSON continue to use the
 reliable command protocol. The SDK never sends a ticket in a datagram.
+
+### Initial sequencer for private duels
+
+In Protobuf v1 the signals `ready` and `ready-direct` may include an
+integer cost in `tick` (1–10000, absent if no sample). This field has
+no simulation meaning until authority is assigned. At tick zero, generation
+one, choose the second seat only when both supplied a cost and the second
+saves strictly more than three units and 15% of the first seat’s cost.
+Direct transport still requires two explicit opt-ins. No offer, ICE or
+control sample confers authority. See [distributed sessions](distributed-network.md).

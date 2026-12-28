@@ -77,6 +77,50 @@ impl<S, C> Authority<S, C> {
     pub fn accepts(&self, owner: Owner) -> bool {
         self.snapshot.owner == owner
     }
+
+    pub(crate) fn consistent_record(&self, offer: Option<Offer>, capacity: usize) -> bool {
+        let current = self.snapshot.owner;
+        self.capacity == capacity && current.generation != 0
+            && self.allocated >= current.generation && self.offer == offer
+            && offer.is_none_or(|o| {
+                o.source == current && o.target.group == current.group
+                    && o.target.worker != current.worker && o.deadline > 0
+                    && o.target.generation == self.allocated
+                    && o.target.generation > current.generation
+            })
+    }
+
+    /// Install the durable position and its contiguous replay suffix after
+    /// recovery fenced the old writer. Never rewind the generation allocator.
+    pub(crate) fn rewind(
+        &mut self,
+        tick: u64,
+        applied: u64,
+        state: S,
+        pending: Vec<C>,
+    ) -> Result<(), Reject> {
+        let s = &self.snapshot;
+        let end = s.pending.back().map_or(s.applied, |c| c.sequence);
+        if self.offer.is_some()
+            || tick > s.tick
+            || applied > s.applied
+            || pending.len() > self.capacity
+            || applied.checked_add(pending.len() as u64) != Some(end)
+        {
+            return Err(Reject::Invalid);
+        }
+        self.snapshot = Snapshot {
+            owner: s.owner,
+            tick,
+            applied,
+            state,
+            pending: pending.into_iter().enumerate().map(|(i, command)| Input {
+                sequence: applied + i as u64 + 1,
+                command,
+            }).collect(),
+        };
+        Ok(())
+    }
     fn allocate(&mut self, worker: u64) -> Result<Owner, Reject> {
         self.allocated = self.allocated.checked_add(1).ok_or(Reject::Exhausted)?;
         Ok(Owner {

@@ -1,11 +1,21 @@
 # Multiplayer SDK
 
+[Reconnect, local channels and exclusive save writers](docs/session-ownership.md)
+
 Independent Rust and browser components for native worlds and hosted matches.
 There is no shared running service. Each host owns its process, state, database,
 admission policy and release schedule. No renderer or account provider is required.
 
+Planning a multiplayer deployment? Start with [simulation and delivery](docs/simulation.md)
+and the [match protocol](docs/wire.md). The [distributed network roadmap](docs/distributed-network.md)
+and [acceptance plan](docs/distributed-testing.md) cover opt-in player hosts,
+relays and resident simulation. Run the [local lab](docs/distributed-testing.md#local-lab)
+to compare native and Wasm outcomes, verify handoff and measure synthetic load.
+
 | Package | Purpose |
 | --- | --- |
+| host | Portable Rust game loop for trusted, embedded or test hosts |
+| ./distributed | Browser worker, placement, clock, experimental peer link and spectator relay |
 | motion | Optional no_std + alloc crate with a bounded prediction journal and a packed pose delta codec |
 | server | Room loading, membership transfers, movement budgets, visibility, compact pose replication, scheduling, metrics and bounded snapshot writes |
 | wasm-host | Optional Wasmtime component host for isolated rules |
@@ -356,6 +366,8 @@ Call `retain_if` only after authorizing the row again. Its predicate must
 verify every non-ID field against current recipient state. Push a fresh row
 when it returns false. Encode once, then commit after a successful write or
 discard before retrying a withheld frame. Delegated encoding requests full rows.
+
+[Exclusive shared saves and restart recovery](docs/shared-saves.md)
 
 ## Portable sessions and simulation
 

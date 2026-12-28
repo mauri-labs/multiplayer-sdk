@@ -78,3 +78,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(feature="loopback-channel")]
+pub mod channel;
