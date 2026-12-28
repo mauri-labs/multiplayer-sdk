@@ -1507,7 +1507,11 @@ impl SignalSession {
     async fn after_local(&mut self) -> Result<(), SignalError> {
         self.collect_events()?;
         self.drive_commands().await?;
-        self.flush_outbound().await
+        self.flush_outbound().await?;
+        if self.signal.phase() == SignalPhase::Direct && self.socket.is_some() {
+            self.close_socket().await;
+        }
+        Ok(())
     }
 
     async fn pump(&mut self) -> Result<(), SignalError> {
@@ -1769,6 +1773,24 @@ async fn connect_socket(
         .as_str()
         .into_client_request()
         .map_err(|_| SignalError::from(TransportError::InvalidUrl))?;
+    if let Some(origin) = &config.origin {
+        let uri = origin
+            .parse::<tokio_tungstenite::tungstenite::http::Uri>()
+            .map_err(|_| TransportError::InvalidUrl)?;
+        if uri.scheme_str() != Some("https")
+            || uri.host().is_none()
+            || uri.query().is_some()
+            || uri.path() != "/"
+            || origin.contains('@')
+            || origin.contains('#')
+        {
+            return Err(TransportError::InvalidUrl.into());
+        }
+        request.headers_mut().insert(
+            "Origin",
+            HeaderValue::from_str(origin).map_err(|_| TransportError::InvalidUrl)?,
+        );
+    }
     let offered = offer_protocols(config.encoding).join(", ");
     request.headers_mut().insert(
         "Sec-WebSocket-Protocol",
@@ -1849,6 +1871,7 @@ pub fn rendezvous_config(
     tls_roots: Option<Vec<u8>>,
 ) -> RoomConfig {
     RoomConfig {
+        origin: None,
         mode: RoomMode::Rendezvous,
         url: url.into(),
         release: "grid-release".into(),

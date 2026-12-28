@@ -1110,8 +1110,16 @@ mod native {
                 if text == "keepalive" {
                     return;
                 }
-                self.handle_mesh_text(slot, &text, session, hub).await;
-                return;
+                if self.config.count > 2
+                    && (text.starts_with("star:")
+                        || text.starts_with("edge:")
+                        || text == "linked:1"
+                        || text == "direct"
+                        || text == "relay")
+                {
+                    self.handle_mesh_text(slot, &text, session, hub).await;
+                    return;
+                }
             }
             let seq = self.decode_seq(&payload);
             if let Some(seq) = seq {
@@ -1678,6 +1686,7 @@ mod tests {
     #[test]
     fn internet_and_lan_configs_fail_closed() {
         let bad = RoomConfig {
+            origin: None,
             mode: RoomMode::Rendezvous,
             url: "ws://example.invalid/room".into(),
             release: "grid-release".into(),

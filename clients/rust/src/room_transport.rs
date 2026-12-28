@@ -57,8 +57,7 @@ pub const DISCOVERY_MAX_PACKET: usize = 24_576;
 /// Compatible DNS-SD length prefix.
 pub const DISCOVERY_HEADER_BYTES: usize = 4;
 /// Compatible DNS-SD queued-byte cap.
-pub const DISCOVERY_MAX_QUEUED_BYTES: usize =
-    (DISCOVERY_MAX_PACKET + DISCOVERY_HEADER_BYTES) * 4;
+pub const DISCOVERY_MAX_QUEUED_BYTES: usize = (DISCOVERY_MAX_PACKET + DISCOVERY_HEADER_BYTES) * 4;
 /// Bonjour identity suffix length.
 pub const DISCOVERY_ID_LENGTH: usize = 12;
 /// SHA-256 topic prefix length in lowercase hex digits.
@@ -182,6 +181,8 @@ impl Default for IceConfig {
 /// Generic native room configuration. No product endpoints or physics.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RoomConfig {
+    /// Trusted application origin, configured by the host, never parsed from invitations.
+    pub origin: Option<String>,
     pub mode: RoomMode,
     pub url: String,
     pub release: String,
@@ -660,10 +661,7 @@ pub fn validate_ice_config(config: &IceConfig, now_ms: i64) -> Result<(), Transp
 }
 
 fn bounded_ice_string(value: &str, max: usize) -> Result<(), TransportError> {
-    if value.is_empty()
-        || value.len() > max
-        || value.bytes().any(|b| b < 0x20 || b == 0x7f)
-    {
+    if value.is_empty() || value.len() > max || value.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return Err(TransportError::InvalidIce);
     }
     Ok(())
@@ -1110,7 +1108,8 @@ pub mod tls {
     use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
     use rustls::server::ParsedCertificate;
     use rustls::{
-        CertificateError, ClientConfig, DigitallySignedStruct, Error, RootCertStore, SignatureScheme,
+        CertificateError, ClientConfig, DigitallySignedStruct, Error, RootCertStore,
+        SignatureScheme,
     };
     use std::sync::Arc;
 
@@ -1118,8 +1117,8 @@ pub mod tls {
         Arc::new(rustls::crypto::ring::default_provider())
     }
 
-    fn tls13_builder() -> Result<rustls::ConfigBuilder<ClientConfig, rustls::WantsVerifier>, TransportError>
-    {
+    fn tls13_builder(
+    ) -> Result<rustls::ConfigBuilder<ClientConfig, rustls::WantsVerifier>, TransportError> {
         ClientConfig::builder_with_provider(provider())
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|_| TransportError::InvalidTlsRoots)
@@ -1442,6 +1441,7 @@ mod tests {
 
     fn lan_config() -> RoomConfig {
         RoomConfig {
+            origin: None,
             mode: RoomMode::LanPinned,
             url: "wss://10.0.0.8:4433/room".into(),
             release: "grid-release".into(),
@@ -1456,6 +1456,7 @@ mod tests {
 
     fn rendezvous_wss_config() -> RoomConfig {
         RoomConfig {
+            origin: None,
             mode: RoomMode::Rendezvous,
             url: "wss://rooms.example.test/grid".into(),
             release: "grid-release".into(),
@@ -1538,18 +1539,22 @@ mod tests {
             Err(TransportError::UnencryptedLan)
         );
         assert!(validate_loopback_channel_url("ws://127.0.0.1/arena").is_ok());
-        assert!(validate_loopback_channel_addr(SocketAddr::V4(SocketAddrV4::new(
-            Ipv4Addr::LOCALHOST,
-            9
-        )))
-        .is_ok());
-        assert!(validate_loopback_channel_addr(SocketAddr::V6(SocketAddrV6::new(
-            Ipv6Addr::LOCALHOST,
-            9,
-            0,
-            0
-        )))
-        .is_err());
+        assert!(
+            validate_loopback_channel_addr(SocketAddr::V4(SocketAddrV4::new(
+                Ipv4Addr::LOCALHOST,
+                9
+            )))
+            .is_ok()
+        );
+        assert!(
+            validate_loopback_channel_addr(SocketAddr::V6(SocketAddrV6::new(
+                Ipv6Addr::LOCALHOST,
+                9,
+                0,
+                0
+            )))
+            .is_err()
+        );
         assert!(validate_loopback_channel_addr(SocketAddr::new(
             IpAddr::V4(Ipv4Addr::new(10, 0, 0, 8)),
             9
@@ -1567,7 +1572,10 @@ mod tests {
             validate_peer_room_frame(&vec![1; PEER_ROOM_MAX_PAYLOAD + 1]),
             Err(TransportError::OversizedFrame)
         );
-        assert_eq!(validate_peer_room_frame(&[]), Err(TransportError::EmptyFrame));
+        assert_eq!(
+            validate_peer_room_frame(&[]),
+            Err(TransportError::EmptyFrame)
+        );
         assert!(validate_peer_link_frame(&vec![1; PEER_LINK_MAX_FRAME]).is_ok());
         assert_eq!(
             validate_native_channel_out(&vec![1; NATIVE_CHANNEL_MAX_OUT + 1]),
@@ -1605,13 +1613,18 @@ mod tests {
 
     #[test]
     fn rejects_missing_or_invalid_pinned_tls_roots() {
-        assert_eq!(validate_pinned_roots(&[]), Err(TransportError::MissingTlsRoots));
+        assert_eq!(
+            validate_pinned_roots(&[]),
+            Err(TransportError::MissingTlsRoots)
+        );
         assert_eq!(
             validate_pinned_roots(b"not-a-certificate"),
             Err(TransportError::InvalidTlsRoots)
         );
         assert_eq!(
-            validate_pinned_roots(b"-----BEGIN CERTIFICATE-----\n@@@@\n-----END CERTIFICATE-----\n"),
+            validate_pinned_roots(
+                b"-----BEGIN CERTIFICATE-----\n@@@@\n-----END CERTIFICATE-----\n"
+            ),
             Err(TransportError::InvalidTlsRoots)
         );
         assert_eq!(
@@ -1679,7 +1692,10 @@ mod tests {
             relay_only: false,
             expires_at: None,
         };
-        assert_eq!(validate_ice_config(&bad, 0), Err(TransportError::InvalidIce));
+        assert_eq!(
+            validate_ice_config(&bad, 0),
+            Err(TransportError::InvalidIce)
+        );
     }
 
     #[test]
@@ -1739,8 +1755,7 @@ mod tests {
         tls::webpki_tls13_client_config().expect("webpki tls config");
         tls::internet_tls13_client_config(None).expect("internet webpki default");
         assert_eq!(
-            tls::internet_tls13_client_config(Some(b"nope"))
-                .unwrap_err(),
+            tls::internet_tls13_client_config(Some(b"nope")).unwrap_err(),
             TransportError::InvalidTlsRoots
         );
     }
@@ -1769,8 +1784,7 @@ mod tests {
         );
         tls::lan_leaf_pin_tls13_client_config(&pin).expect("lan leaf pin tls config");
         assert_eq!(
-            tls::lan_leaf_pin_tls13_client_config("@@@@")
-                .unwrap_err(),
+            tls::lan_leaf_pin_tls13_client_config("@@@@").unwrap_err(),
             TransportError::InvalidTlsRoots
         );
 
@@ -1810,7 +1824,8 @@ mod tests {
             tls::verify_lan_leaf_certificate(&cert, &[], &other_host, now, &leaf_pin),
             Err(TransportError::InvalidTlsRoots)
         );
-        let before = rustls::pki_types::UnixTime::since_unix_epoch(std::time::Duration::from_secs(0));
+        let before =
+            rustls::pki_types::UnixTime::since_unix_epoch(std::time::Duration::from_secs(0));
         assert_eq!(
             tls::verify_lan_leaf_certificate(&cert, &[], &localhost, before, &leaf_pin),
             Err(TransportError::InvalidTlsRoots)
