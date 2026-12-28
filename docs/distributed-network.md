@@ -8,11 +8,15 @@ player's action, server cost and recovery after a crash. Change one variable at
 a time. A million players across rooms, a million in separate areas of one world
 and a million in one crowd are three different workloads.
 
-## Private group delivery
+## Standalone peer host
+
+Use [peerRoom](../sdk/browser/peer-room.js) for a dedicated unrated session on a player device without a coordinator. Supply one unique grant per seat, bind seat zero locally and carry Protobuf v1 over an authenticated channel such as a pinned TLS WebSocket. Validate the pinned release and schema before accepting the assigned seat. Send ready after loading. The owner sequences 60 Hz frames only once every participant is ready. Disconnecting an admitted seat closes this session. No results are authoritative. Discovery records contain no admission grants.
+
+## Unrated group delivery
 
 Use the browser `./distributed` entry. The two-seat topology uses
 `connectDuel` with player ordering. For 3–8 seats use [connectGrid](../sdk/browser/grid.js)
-with an elected player clock or Arena fallback. Both paths require a private unrated room and explicit
+with an elected player clock or Arena fallback. Both paths require an unrated room and explicit
 agreement of every participant before SDP or ICE exchange. Configure
 `validateIceConfig` for short-lived ICE credentials. Never ship the TURN
 shared secret. An invalid relay-only policy must not open a direct route.
@@ -151,7 +155,7 @@ branches are never merged.
 
 ### Consented peer transport
 
-Set `direct: true` only after approval for a private unrated mode and separate
+Set `direct: true` only after approval for an unrated mode (including random matching) and separate
 consent from the local player to share network addresses. The default is false.
 The adapter advertises `ready-direct` only when RTC is supported. It creates
 no RTCPeerConnection until Arena confirms both seats opted in. Arena forwards
