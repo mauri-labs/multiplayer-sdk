@@ -991,6 +991,10 @@ impl<C: Clock> RoomSignal<C> {
 
     fn on_signal_frame(&mut self, slot: u8, payload: Vec<u8>) -> Result<(), SignalError> {
         if self.config.count == 2 {
+            // Late ICE candidates can cross the relay commit.
+            if self.phase == SignalPhase::Relay && self.slot == Some(slot) {
+                return Ok(());
+            }
             if self.phase != SignalPhase::Negotiating {
                 return self.fail(SignalError::UnexpectedFrame);
             }

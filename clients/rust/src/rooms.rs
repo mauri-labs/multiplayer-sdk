@@ -764,8 +764,7 @@ mod native {
                 let _ = link.pump();
                 let signals = link.drain_signals();
                 let events = link.drain_events();
-                let opened = link.opened();
-                let closed = link.closed();
+
                 for text in signals {
                     if let Err(err) = send_rtc_signal(session, &text).await {
                         hub.push(RoomEvent::Failed(err));
@@ -773,12 +772,6 @@ mod native {
                 }
                 for event in events {
                     self.on_link_event(event, session, hub).await;
-                }
-                if opened && self.phase == RoomPhase::Negotiating {
-                    let _ = session.on_rtc_open().await;
-                }
-                if closed && matches!(self.phase, RoomPhase::Negotiating | RoomPhase::Direct) {
-                    let _ = session.on_rtc_closed().await;
                 }
             }
             if self.mesh.is_some() {
@@ -1313,9 +1306,8 @@ mod native {
             hub: &EventHub,
         ) {
             match event {
-                MeshEvent::Signal(text) => {
-                    let _ = send_rtc_signal(session, &text).await;
-                }
+                // drain_signals owns transmission. The mirrored event is informational.
+                MeshEvent::Signal(_) => {}
                 MeshEvent::Open => {
                     let _ = session.on_rtc_open().await;
                 }
