@@ -1,10 +1,14 @@
 {
+  "packageManager": "bun@1.5.0",
   "name": "@mauri-labs/multiplayer-sdk",
   "version": "0.1.0",
   "private": true,
   "type": "module",
   "license": "MIT",
   "sideEffects": false,
+  "scripts": {
+    "test": "bun test --isolate ./sdk/browser ./tools"
+  },
   "exports": {
     "./match": "./sdk/browser/match-v1.js",
     "./duel": "./sdk/browser/duel.js",

@@ -69,8 +69,8 @@ measurements before switching distant bodies to interpolation.
 
 ## Verification
 
-Run `node --test sdk/browser/prediction*.test.js sdk/browser/duel*.test.js`
-and `node --experimental-test-module-mocks tools/duel-network.mjs` on Node 22.
+Run `bun test --isolate sdk/browser/prediction*.test.js sdk/browser/duel*.test.js`
+and `bun tools/duel-network.mjs` on Bun 1.5.0.
 The latter connects two real sequencers through virtual peers. It covers
 0, 10, 50, 120 and 250 ms symmetric RTT, deterministic 0/1/5/10% loss on
 the unordered lane, packet reordering, an ordered delivery stall and a 10 ms
@@ -78,7 +78,7 @@ pulse. Compare all 74 accepted changes and the entire common prefix per run.
 Also test a burst of 200 same-direction samples and termination on a mismatched digest. A lost datagram on the ordered lane is represented by delay. The experiment
 does not model congestion control, TURN or radio conditions.
 
-Run `node tools/prediction-load.mjs` to exercise 2, 4, 8, 16, 32 and 64
+Run `bun tools/prediction-load.mjs` to exercise 2, 4, 8, 16, 32 and 64
 seats for 3,600 ticks each. Alternate between isolated and touching bodies.
 On macOS arm64 and Node 22.18 one 64-seat run processed 230,400 changes plus
 duplicates at 315 µs p95 per tick including assertions. This covers the input

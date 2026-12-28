@@ -1,6 +1,6 @@
-// Run with node --experimental-test-module-mocks tools/duel-network.mjs.
+// Run with bun tools/duel-network.mjs.
 // Only peer delivery and time are virtual. Both SDK sessions and codecs run.
-import {mock} from 'node:test'
+import {mock} from 'bun:test'
 import assert from 'node:assert/strict'
 import {WireCodec,PROTOBUF} from '../sdk/browser/match-v1.js'
 let loss, fast, dropped, blocked
@@ -13,7 +13,7 @@ function until(t) {
  }
  now=t
 }
-mock.module('../sdk/browser/duel-peer.js',{namedExports:{createDuelPeer(opts){
+mock.module('../sdk/browser/duel-peer.js',()=>({createDuelPeer(opts){
   const i=opts.seat;peers[i]=opts
   return {async start(){opts.onOpen()},close(){},send(bytes,latest){
     let wait = i===0 ? Math.max(out,stop-now) : inp
@@ -24,7 +24,7 @@ mock.module('../sdk/browser/duel-peer.js',{namedExports:{createDuelPeer(opts){
     setTimeout(()=>peers[1-i].onFrame(bytes,latest),wait)
     return true
   }}
-}}})
+}}))
 const {connectDuel,DUEL_SCHEMA}=await import('../sdk/browser/duel.js')
 globalThis.RTCPeerConnection=class {}
 globalThis.WebSocket=class {

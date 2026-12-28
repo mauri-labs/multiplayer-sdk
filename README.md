@@ -243,7 +243,7 @@ Repeated slow poses are held samples. The player adds roughly one sampling
 interval minus one publication period to the display delay, bounds catch-up
 and holds on underrun. Teleports reset history. The optional fifth sample
 callback argument gives the interpolated server timeline position.
-Run node sdk/bench/pose-playback.mjs to compare smoothness and age under
+Run bun sdk/bench/pose-playback.mjs to compare smoothness and age under
 deterministic delivery jitter. An optional path selects a previous JS module. Authorization
 uses current server state. For temporary interest loss, set signalChannel's
 retainMs above the lifetime of one-shot signals. Reset on reconnect.

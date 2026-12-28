@@ -81,7 +81,7 @@ connected bodies together. Importing the module alone changes no host policy.
 ## Checks
 
 ```sh
-node --test sdk/browser/*.test.js
+bun test --isolate sdk/browser/*.test.js
 cargo test --locked --all-features --all-targets --manifest-path server/Cargo.toml
 cargo test --locked --all-features --all-targets --manifest-path clients/rust/Cargo.toml
 swiftc -typecheck native/Motion.swift native/Session.swift

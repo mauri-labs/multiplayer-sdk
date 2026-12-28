@@ -7,7 +7,7 @@ Use the [space cursor](../sdk/browser/space-cursor.js) on each connection. Start
 Run from the repository root.
 
 ```sh
-node --input-type=module <<'EOF'
+bun - <<'EOF'
 import assert from "node:assert/strict";
 import { createSpaceCursor } from "./sdk/browser/space-cursor.js";
 
@@ -51,6 +51,6 @@ Run the unit tests from the repository root.
 
 ```sh
 cargo test --locked --manifest-path native/Cargo.toml --features loopback-channel --lib channel::tests
-node --test sdk/browser/space-cursor.test.js
+bun test --isolate sdk/browser/space-cursor.test.js
 cargo test --locked --manifest-path server/Cargo.toml --lib shared_save::tests
 ```

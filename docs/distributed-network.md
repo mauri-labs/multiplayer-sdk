@@ -90,7 +90,7 @@ of 108000 rows at eight seats uses up to 6.95 MB of typed array storage.
 At least one process must retain the history and a signaling path must
 exist to rebuild lost links. Browser cold starts also require the assets.
 Test the discovery boundary with `GridDiscoveryChecks.swift` and the
-protocol with `node --test sdk/browser/*.test.js`.
+protocol with `bun test --isolate sdk/browser/*.test.js`.
 
 Use `pairOwner` to distribute optional collision forecasts. Ownership rotates
 every 120 steps. All peers integrate all cars. Compare digests every 30
@@ -242,7 +242,7 @@ After 160 ms by default, recompute the missing projection. Route loss
 invalidates early replies and resolves outstanding work locally.
 Never apply untrusted projections to authoritative physics or rewards.
 
-Run `node --test sdk/browser/duel*.test.js sdk/browser/subhost.test.js`.
+Run `bun test --isolate sdk/browser/duel*.test.js sdk/browser/subhost.test.js`.
 The consumer's real two-browser smoke test also verifies bidirectional
 DataChannel traffic, opt-out, silent loss and ownership cutover.
 

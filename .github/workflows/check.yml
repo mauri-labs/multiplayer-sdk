@@ -7,9 +7,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.5.0
       - run: |
           for package in server sdk/wire sdk/rust wasm-host; do
             cargo test --locked --manifest-path "$package/Cargo.toml"
           done
-          node --check sdk/browser/match-v1.js
+          bun run test
+          bun tools/duel-network.mjs
           cargo check --locked --manifest-path clients/rust/Cargo.toml --all-features --all-targets

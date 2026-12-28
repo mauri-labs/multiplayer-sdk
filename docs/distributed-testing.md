@@ -32,11 +32,11 @@ pins it for loopback, and deletes the temporary directory on exit.
 ```sh
 cargo test --locked --all-targets --manifest-path host/Cargo.toml
 cargo test --locked --all-targets --manifest-path examples/host-fixture/Cargo.toml
-node --test sdk/browser/*.test.js sdk/browser/*.test.mjs tools/*.test.mjs
-node tools/distributed-load.mjs
-node tools/distributed-lab.mjs
-node tools/distributed-lab.mjs --browser --load 60 > distributed-report.json
-node tools/distributed-mcp.mjs distributed-report.json
+bun test --isolate sdk/browser/*.test.js sdk/browser/*.test.mjs tools/*.test.mjs
+bun tools/distributed-load.mjs
+bun tools/distributed-lab.mjs
+bun tools/distributed-lab.mjs --browser --load 60 > distributed-report.json
+bun tools/distributed-mcp.mjs distributed-report.json
 ```
 
 The last command serves the read-only `distributed_status` MCP tool over
@@ -114,7 +114,7 @@ acceptance suite exercises the following with a real loopback Arena router.
 | Close current owner after handoff | The original owner returns under a third generation and retires the lost vehicle |
 | Keep owner socket open without sending steps | Arena socket test verifies automatic lease expiry and next committed tick |
 
-Run `node --test sdk/browser/duel*.test.js sdk/browser/subhost.test.js`
+Run `bun test --isolate sdk/browser/duel*.test.js sdk/browser/subhost.test.js`
 for deterministic protocol and scheduling tests. Loopback evidence does not
 establish external ICE success, capacity or latency gains.
 
@@ -139,7 +139,7 @@ Observers receive public projections only.
 From the SDK root, extend the [simulation checks](simulation.md#checks) to both browser test extensions and the wire codec.
 
 ```sh
-node --test sdk/browser/*.test.js sdk/browser/*.test.mjs
+bun test --isolate sdk/browser/*.test.js sdk/browser/*.test.mjs
 cargo test --locked --all-features --all-targets --manifest-path server/Cargo.toml
 cargo test --locked --all-features --all-targets --manifest-path sdk/wire/Cargo.toml
 cargo test --locked --all-features --all-targets --manifest-path clients/rust/Cargo.toml
