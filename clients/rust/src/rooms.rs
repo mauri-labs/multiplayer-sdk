@@ -522,6 +522,41 @@ impl RoomSession {
 
 #[cfg(all(feature = "native-rooms", feature = "arena-protobuf"))]
 impl RoomSession {
+    /// Ordered Protobuf v1 transport for Arena protocols that expose their own
+    /// seat/clock signals. The caller owns admission and the match codec.
+    pub fn connect_relay(url: String, origin: String) -> Result<Self, RoomError> {
+        let parsed =
+            crate::room_signal::validate_signal_url(&url).map_err(|_| RoomError::InvalidConfig)?;
+        let tls =
+            crate::room_signal::tls_attachment(&url, None).map_err(|_| RoomError::InvalidConfig)?;
+        spawn_session(RoomKind::Arena, move |rx, hub| {
+            let run = || -> Result<(), RoomError> {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|_| RoomError::InvalidConfig)?
+                    .block_on(async {
+                        let (mut socket, _) = crate::room_signal::connect_socket(
+                            &url,
+                            Some(&origin),
+                            Encoding::StrictProtobuf,
+                            &parsed,
+                            &tls,
+                        )
+                        .await
+                        .map_err(|e| RoomError::Transport(e.to_string()))?;
+                        hub.push(RoomEvent::Phase(RoomPhase::Admitted));
+                        native::relay(&mut socket, &rx, &hub).await
+                    })
+            };
+            if let Err(e) = run() {
+                hub.push(RoomEvent::Failed(e))
+            }
+            hub.push(RoomEvent::Closed);
+            hub.close();
+        })
+    }
+
     /// Dial an Arena Protobuf v1 match. Internet WSS uses Mozilla WebPKI unless roots are pinned.
     pub fn connect_arena(
         url: impl Into<String>,
@@ -688,6 +723,39 @@ mod native {
             Some(wait) => wait.notified().await,
             None => std::future::pending().await,
         }
+    }
+
+    #[cfg(feature = "arena-protobuf")]
+    pub(super) async fn relay(
+        socket: &mut crate::room_signal::SignalSocket,
+        rx: &Receiver<CommandEnvelope>,
+        hub: &EventHub,
+    ) -> Result<(), RoomError> {
+        use crate::room_signal::SocketWait;
+        while !hub.is_closed() {
+            tokio::select! {
+                envelope=recv_async(rx,hub)=>{
+                    let Some(envelope)=envelope else{break};
+                    let result=match &envelope.command{
+                        RoomCommand::SendReliable(bytes)|RoomCommand::SendMatch(bytes) if (1..=16384).contains(&bytes.len())=>{
+                            socket.send_binary(bytes.clone()).await.map_err(|e|RoomError::Transport(e.to_string()))
+                        }
+                        RoomCommand::Close=>{reply(envelope,Ok(()));break}
+                        _=>Err(RoomError::InvalidCommand)
+                    };
+                    let failed=result.is_err();
+                    reply(envelope,result);
+                    if failed {break}
+                }
+                message=socket.next_message(None)=>match message{
+                    SocketWait::Binary(bytes) if (1..=16384).contains(&bytes.len())=>hub.push(RoomEvent::Frame{seat:0,bytes,latest:false,seq:None}),
+                    SocketWait::Ignore=>{},
+                    SocketWait::Closed=>break,
+                    _=>return Err(RoomError::Transport("invalid relay frame".into()))
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn recv_async(rx: &Receiver<CommandEnvelope>, hub: &EventHub) -> Option<CommandEnvelope> {
@@ -1719,5 +1787,16 @@ mod tests {
         let adapter = ArenaAdapter::new("table");
         assert_eq!(adapter.offer_protocols(), &[ARENA_PROTOBUF_ADAPTER]);
         assert_eq!(AuthorityKind::State, AuthorityKind::State);
+    }
+    #[cfg(all(feature = "native-rooms", feature = "arena-protobuf"))]
+    #[test]
+    fn relay_rejects_cleartext_remote_and_non_websocket_urls() {
+        for url in [
+            "ws://192.168.1.2/room",
+            "https://example.org/room",
+            "ws://example.org/room",
+        ] {
+            assert!(RoomSession::connect_relay(url.into(), "https://game.example".into()).is_err());
+        }
     }
 }

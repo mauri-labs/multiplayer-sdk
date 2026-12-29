@@ -1383,7 +1383,7 @@ pub struct SignalSession {
     events: BoundedQueue<SignalEvent>,
 }
 
-enum SignalSocket {
+pub(crate) enum SignalSocket {
     Plain(tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>),
     Tls(tokio_tungstenite::WebSocketStream<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>),
 }
@@ -1627,7 +1627,14 @@ impl SignalSession {
     async fn dial(&mut self) -> Result<(), SignalError> {
         validate_reconnect_url(&self.config.url, &self.config.url)?;
         let parsed = validate_signal_url(&self.config.url)?;
-        let (socket, protocol) = connect_socket(&self.config, &parsed, self.signal.tls()).await?;
+        let (socket, protocol) = connect_socket(
+            &self.config.url,
+            self.config.origin.as_deref(),
+            self.config.encoding,
+            &parsed,
+            self.signal.tls(),
+        )
+        .await?;
         self.socket = Some(socket);
         if let Err(err) = self.signal.on_open(Some(protocol.as_str())) {
             self.close_socket().await;
@@ -1664,7 +1671,7 @@ impl SignalSession {
     }
 }
 
-enum SocketWait {
+pub(crate) enum SocketWait {
     Binary(Vec<u8>),
     Timeout,
     Closed,
@@ -1673,7 +1680,7 @@ enum SocketWait {
 }
 
 impl SignalSocket {
-    async fn send_binary(&mut self, bytes: Vec<u8>) -> Result<(), SignalError> {
+    pub(crate) async fn send_binary(&mut self, bytes: Vec<u8>) -> Result<(), SignalError> {
         use futures_util::SinkExt;
         use tokio_tungstenite::tungstenite::Message;
         let send = async {
@@ -1700,7 +1707,7 @@ impl SignalSocket {
         Ok(())
     }
 
-    async fn next_message(&mut self, wait: Option<Duration>) -> SocketWait {
+    pub(crate) async fn next_message(&mut self, wait: Option<Duration>) -> SocketWait {
         use futures_util::StreamExt;
         use tokio_tungstenite::tungstenite::Message;
         let next = async {
@@ -1751,8 +1758,10 @@ impl SignalSocket {
     }
 }
 
-async fn connect_socket(
-    config: &RoomConfig,
+pub(crate) async fn connect_socket(
+    url: &str,
+    origin: Option<&str>,
+    encoding: Encoding,
     parsed: &ParsedRoomUrl,
     tls: &TlsAttachment,
 ) -> Result<(SignalSocket, String), SignalError> {
@@ -1778,12 +1787,10 @@ async fn connect_socket(
     ws_config.max_message_size = Some(RENDEZVOUS_MAX_FRAME);
     ws_config.max_frame_size = Some(RENDEZVOUS_MAX_FRAME);
 
-    let mut request = config
-        .url
-        .as_str()
+    let mut request = url
         .into_client_request()
         .map_err(|_| SignalError::from(TransportError::InvalidUrl))?;
-    if let Some(origin) = &config.origin {
+    if let Some(origin) = origin {
         let uri = origin
             .parse::<tokio_tungstenite::tungstenite::http::Uri>()
             .map_err(|_| TransportError::InvalidUrl)?;
@@ -1801,7 +1808,7 @@ async fn connect_socket(
             HeaderValue::from_str(origin).map_err(|_| TransportError::InvalidUrl)?,
         );
     }
-    let offered = offer_protocols(config.encoding).join(", ");
+    let offered = offer_protocols(encoding).join(", ");
     request.headers_mut().insert(
         "Sec-WebSocket-Protocol",
         HeaderValue::from_str(&offered)
@@ -1821,7 +1828,7 @@ async fn connect_socket(
                 .headers()
                 .get("Sec-WebSocket-Protocol")
                 .and_then(|value| value.to_str().ok());
-            let protocol = accept_protocol(config.encoding, selected)?.to_string();
+            let protocol = accept_protocol(encoding, selected)?.to_string();
             Ok((SignalSocket::Plain(ws), protocol))
         }
         TlsAttachment::WebPki | TlsAttachment::Pinned { .. } => {
@@ -1846,7 +1853,7 @@ async fn connect_socket(
                 .headers()
                 .get("Sec-WebSocket-Protocol")
                 .and_then(|value| value.to_str().ok());
-            let protocol = accept_protocol(config.encoding, selected)?.to_string();
+            let protocol = accept_protocol(encoding, selected)?.to_string();
             Ok((SignalSocket::Tls(ws), protocol))
         }
     }
