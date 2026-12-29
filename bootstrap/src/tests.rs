@@ -166,6 +166,47 @@ fn rejects_non_https_wss_credentials_queries_and_fragments() {
     }
     assert!(validate_endpoint("https://play.example/r").is_ok());
     assert!(validate_endpoint("wss://play.example/s").is_ok());
+    assert!(validate_endpoint("https://play.example").is_ok());
+    assert!(validate_endpoint("wss://play.example").is_ok());
+}
+
+#[test]
+fn rejects_malformed_hosts_ports_paths_and_reserved_encodings() {
+    let bad = [
+        "https://play.example:abc/r",
+        "https://play.example:99999/r",
+        "https://play.example:0/r",
+        "https://play.example:/r",
+        "https://[::1/r",
+        "https://play..example/r",
+        "https://-play.example/r",
+        "https://play.example./r",
+        "https://play.example/../r",
+        "https://play.example/./r",
+        "https://play.example/a/../../r",
+        "https://play.example/%2e%2e/r",
+        "https://play.example/%2E%2E/r",
+        "https://play.example/%2fsecret",
+        "https://play.example/r%3ftoken=1",
+        "https://user%40play.example/r",
+        "https://play.example/r%23frag",
+        "https://play.example/r%5c..",
+        "https://play.example/%00r",
+        "wss://play.example:65536/s",
+        "ftp://play.example/r",
+    ];
+    for url in bad {
+        assert_eq!(validate_endpoint(url), Err(Error::InvalidEndpoint), "{url}");
+        let keys = keys();
+        let body = payload(1, 100, &[url]);
+        let sig = sign(&keys, &body);
+        let mut v = verifier(&keys);
+        assert_eq!(v.verify(&body, &sig, 10), Err(Error::InvalidEndpoint), "{url}");
+    }
+    assert!(validate_endpoint("https://play.example:8443/r").is_ok());
+    assert!(validate_endpoint("wss://[::1]/s").is_ok());
+    assert!(validate_endpoint("https://127.0.0.1/r").is_ok());
+    assert!(validate_endpoint("wss://[::1]:8443/s").is_ok());
 }
 
 #[test]
@@ -245,6 +286,44 @@ fn disk_cache_revalidates_signature_expiry_identity_and_revision() {
 
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(&older_path);
+}
+
+#[test]
+fn cache_same_revision_restarts_with_fresh_verifier_and_rejects_live_replay() {
+    let keys = keys();
+    let path = cache_path();
+    let body = payload(7, 100, &["https://play.example/r"]);
+    let sig = sign(&keys, &body);
+    let mut live = verifier(&keys);
+    live.verify(&body, &sig, 10).unwrap();
+    live.store_cache(&path, &body, &sig).unwrap();
+
+    assert_eq!(live.load_cache(&path, 10), Err(Error::Replay));
+    assert_eq!(live.verify(&body, &sig, 10), Err(Error::Replay));
+
+    let mut restarted = verifier(&keys);
+    let list = restarted.load_cache(&path, 10).unwrap();
+    assert_eq!(list.revision, 7);
+    assert_eq!(restarted.accepted_revision(), Some(7));
+    assert_eq!(restarted.load_cache(&path, 10), Err(Error::Replay));
+
+    let newer = payload(8, 120, &["wss://play.example/s"]);
+    let newer_sig = sign(&keys, &newer);
+    assert_eq!(restarted.verify(&newer, &newer_sig, 10).unwrap().revision, 8);
+    assert_eq!(live.verify(&newer, &newer_sig, 10).unwrap().revision, 8);
+    assert_eq!(live.verify(&newer, &newer_sig, 10), Err(Error::Replay));
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn disk_cache_rejects_oversized_file_before_unbounded_read() {
+    let keys = keys();
+    let path = cache_path();
+    std::fs::write(&path, vec![0u8; MAX_CACHE_BYTES + 1]).unwrap();
+    let mut loader = verifier(&keys);
+    assert_eq!(loader.load_cache(&path, 10), Err(Error::Cache));
+    let _ = std::fs::remove_file(&path);
 }
 
 #[test]

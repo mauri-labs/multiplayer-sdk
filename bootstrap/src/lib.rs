@@ -7,8 +7,10 @@
 
 use ring::signature::{UnparsedPublicKey, ED25519};
 use serde_json::Value;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::Path;
+use url::{Host, Url};
 
 /// Ed25519 public key length in bytes.
 pub const PUBLIC_KEY_LEN: usize = 32;
@@ -156,7 +158,7 @@ impl RegionalVerifier {
 
     /// Load a disk cache and re-verify signature, bounds, identity, URLs, revision, and expiry.
     pub fn load_cache(&mut self, path: &Path, now: u64) -> Result<RegionalList, Error> {
-        let blob = fs::read(path).map_err(|_| Error::Cache)?;
+        let blob = read_bounded_cache(path)?;
         if blob.len() < CACHE_MAGIC.len() + SIGNATURE_LEN || blob.len() > MAX_CACHE_BYTES {
             return Err(Error::Cache);
         }
@@ -283,7 +285,7 @@ fn bound_field(value: &str) -> Result<(), Error> {
     Ok(())
 }
 
-/// Restrict endpoints to HTTPS/WSS without credentials, queries, or fragments.
+/// Restrict endpoints to canonical HTTPS/WSS URLs with a valid host and port.
 pub fn validate_endpoint(url: &str) -> Result<(), Error> {
     if url.is_empty() || url.len() > MAX_FIELD_LEN {
         return Err(Error::InvalidEndpoint);
@@ -292,6 +294,9 @@ pub fn validate_endpoint(url: &str) -> Result<(), Error> {
         return Err(Error::InvalidEndpoint);
     }
     if url.contains('@') || url.contains('?') || url.contains('#') {
+        return Err(Error::InvalidEndpoint);
+    }
+    if has_reserved_or_dangerous_encoding(url) {
         return Err(Error::InvalidEndpoint);
     }
     let rest = if let Some(rest) = url.strip_prefix("https://") {
@@ -304,11 +309,251 @@ pub fn validate_endpoint(url: &str) -> Result<(), Error> {
     if rest.is_empty() || rest.starts_with('/') {
         return Err(Error::InvalidEndpoint);
     }
-    let host = rest.split('/').next().unwrap_or("");
-    if host.is_empty() {
+    if rest.contains('\\') {
+        return Err(Error::InvalidEndpoint);
+    }
+    validate_original_authority(rest)?;
+    if original_path_is_dangerous(rest) {
+        return Err(Error::InvalidEndpoint);
+    }
+    let parsed = Url::parse(url).map_err(|_| Error::InvalidEndpoint)?;
+    if parsed.cannot_be_a_base() {
+        return Err(Error::InvalidEndpoint);
+    }
+    if parsed.scheme() != "https" && parsed.scheme() != "wss" {
+        return Err(Error::InvalidEndpoint);
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(Error::InvalidEndpoint);
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(Error::InvalidEndpoint);
+    }
+    match parsed.host() {
+        Some(Host::Domain(host)) if valid_domain_host(host) => {}
+        Some(Host::Ipv4(_)) | Some(Host::Ipv6(_)) => {}
+        _ => return Err(Error::InvalidEndpoint),
+    }
+    match parsed.port() {
+        Some(0) => return Err(Error::InvalidEndpoint),
+        Some(_) | None => {}
+    }
+    if parsed_path_is_dangerous(parsed.path()) || decoded_path_is_dangerous(parsed.path()) {
+        return Err(Error::InvalidEndpoint);
+    }
+    if path_was_normalized(rest, parsed.path()) {
+        return Err(Error::InvalidEndpoint);
+    }
+    if !serialized_matches_input(parsed.as_str(), url) {
         return Err(Error::InvalidEndpoint);
     }
     Ok(())
+}
+
+fn read_bounded_cache(path: &Path) -> Result<Vec<u8>, Error> {
+    let mut file = File::open(path).map_err(|_| Error::Cache)?;
+    let len = file.metadata().map_err(|_| Error::Cache)?.len();
+    if len > MAX_CACHE_BYTES as u64 {
+        return Err(Error::Cache);
+    }
+    let mut blob = vec![0u8; len as usize];
+    file.read_exact(&mut blob).map_err(|_| Error::Cache)?;
+    let mut extra = [0u8; 1];
+    if file.read(&mut extra).map_err(|_| Error::Cache)? != 0 {
+        return Err(Error::Cache);
+    }
+    Ok(blob)
+}
+
+fn serialized_matches_input(serialized: &str, url: &str) -> bool {
+    serialized == url || serialized.strip_suffix('/').is_some_and(|trimmed| trimmed == url)
+}
+
+fn validate_original_authority(rest: &str) -> Result<(), Error> {
+    let authority = match rest.find('/') {
+        Some(i) => &rest[..i],
+        None => rest,
+    };
+    if authority.is_empty() {
+        return Err(Error::InvalidEndpoint);
+    }
+    if authority.starts_with('[') {
+        let end = authority.find(']').ok_or(Error::InvalidEndpoint)?;
+        if end == 1 {
+            return Err(Error::InvalidEndpoint);
+        }
+        let after = &authority[end + 1..];
+        if after.is_empty() {
+            return Ok(());
+        }
+        let port = after
+            .strip_prefix(':')
+            .ok_or(Error::InvalidEndpoint)?;
+        return validate_port_text(port);
+    }
+    if authority.contains(']') || authority.bytes().filter(|b| *b == b':').count() > 1 {
+        return Err(Error::InvalidEndpoint);
+    }
+    if let Some((host, port)) = authority.rsplit_once(':') {
+        if host.is_empty() {
+            return Err(Error::InvalidEndpoint);
+        }
+        validate_port_text(port)?;
+    }
+    Ok(())
+}
+
+fn validate_port_text(port: &str) -> Result<(), Error> {
+    if port.is_empty() || port.len() > 5 || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(Error::InvalidEndpoint);
+    }
+    if port.len() > 1 && port.starts_with('0') {
+        return Err(Error::InvalidEndpoint);
+    }
+    let value: u32 = port.parse().map_err(|_| Error::InvalidEndpoint)?;
+    if value == 0 || value > 65535 {
+        return Err(Error::InvalidEndpoint);
+    }
+    Ok(())
+}
+
+fn path_was_normalized(rest: &str, parsed_path: &str) -> bool {
+    let original = match rest.find('/') {
+        Some(i) => &rest[i..],
+        None => "",
+    };
+    if original.is_empty() {
+        parsed_path != "/"
+    } else {
+        original != parsed_path
+    }
+}
+
+fn decoded_path_is_dangerous(path: &str) -> bool {
+    let Some(decoded) = percent_decode(path) else {
+        return true;
+    };
+    parsed_path_is_dangerous(&decoded)
+}
+
+fn percent_decode(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'%' {
+            out.push(bytes[i]);
+            i += 1;
+            continue;
+        }
+        if i + 2 >= bytes.len() {
+            return None;
+        }
+        let decoded = match (from_hex(bytes[i + 1]), from_hex(bytes[i + 2])) {
+            (Some(hi), Some(lo)) => (hi << 4) | lo,
+            _ => return None,
+        };
+        out.push(decoded);
+        i += 3;
+    }
+    String::from_utf8(out).ok()
+}
+
+fn valid_domain_host(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 || host.starts_with('.') || host.ends_with('.') {
+        return false;
+    }
+    if host.contains("..") {
+        return false;
+    }
+    host.split('.').all(|label| {
+        let bytes = label.as_bytes();
+        if bytes.is_empty() || bytes.len() > 63 {
+            return false;
+        }
+        let first = bytes[0];
+        let last = bytes[bytes.len() - 1];
+        first.is_ascii_alphanumeric()
+            && last.is_ascii_alphanumeric()
+            && bytes
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+    })
+}
+
+fn original_path_is_dangerous(rest: &str) -> bool {
+    let path = match rest.find('/') {
+        Some(i) => &rest[i..],
+        None => return false,
+    };
+    parsed_path_is_dangerous(path)
+}
+
+fn parsed_path_is_dangerous(path: &str) -> bool {
+    if path.contains('\\') || path.contains("//") {
+        return true;
+    }
+    path.split('/').any(|segment| segment == "." || segment == "..")
+}
+
+fn has_reserved_or_dangerous_encoding(url: &str) -> bool {
+    let bytes = url.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'%' {
+            i += 1;
+            continue;
+        }
+        if i + 2 >= bytes.len() {
+            return true;
+        }
+        let decoded = match (from_hex(bytes[i + 1]), from_hex(bytes[i + 2])) {
+            (Some(hi), Some(lo)) => (hi << 4) | lo,
+            _ => return true,
+        };
+        if is_reserved_or_dangerous_byte(decoded) {
+            return true;
+        }
+        i += 3;
+    }
+    false
+}
+
+fn is_reserved_or_dangerous_byte(byte: u8) -> bool {
+    byte <= 0x20
+        || byte == 0x7f
+        || matches!(
+            byte,
+            b':' | b'/'
+                | b'?'
+                | b'#'
+                | b'['
+                | b']'
+                | b'@'
+                | b'!'
+                | b'$'
+                | b'&'
+                | b'\''
+                | b'('
+                | b')'
+                | b'*'
+                | b'+'
+                | b','
+                | b';'
+                | b'='
+                | b'%'
+                | b'\\'
+                | b'.'
+        )
+}
+
+fn from_hex(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// Why a subscription closed.
