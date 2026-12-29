@@ -20,23 +20,7 @@
 //! on [`LanHost::wait_event`] or [`LanHost::next_wakeup`]; an idle host
 //! reports no wakeup and never polls.
 //!
-//! # Public binding
-//!
-//! This file is not wired yet. The crate-root worker should declare it
-//! beside the other native room modules and re-export the host types:
-//!
-//! ```ignore
-//! // clients/rust/src/lib.rs
-//! #[cfg(feature = "native-rooms")]
-//! mod room_lan_host;
-//!
-//! // clients/rust/src/rooms.rs
-//! #[cfg(feature = "native-rooms")]
-//! pub use crate::room_lan_host::{
-//!     admit_invite_endpoint, admit_trusted_lan_interface, LanHost, LanHostConfig,
-//!     LanHostEvent, LanHostPeerId, LanInviteEndpoint,
-//! };
-//! ```
+//! The public listener API is exposed through `crate::rooms`.
 //!
 //! Tests: `cargo test --manifest-path clients/rust/Cargo.toml --features native-rooms room_lan_host`.
 
@@ -72,7 +56,7 @@ impl LanHostPeerId {
 pub struct LanInviteEndpoint {
     /// Absolute invite path, for example `/room`.
     pub path: String,
-    /// Exact `https://` origin browsers must present. Native pinned clients may omit `Origin`.
+    /// Exact HTTPS or explicit IPv4 loopback UI origin browsers must present. Native pinned clients may omit `Origin`.
     pub allowed_origin: String,
 }
 
@@ -137,6 +121,9 @@ pub fn admit_invite_path(path: &str) -> Result<(), TransportError> {
 }
 
 pub fn admit_allowed_origin(origin: &str) -> Result<(), TransportError> {
+    if let Some(port) = origin.strip_prefix("http://127.0.0.1:") {
+        return parse_origin_port(port).map(|_| ());
+    }
     parse_https_origin(origin).map(|_| ())
 }
 
@@ -221,6 +208,9 @@ fn parse_origin_port(text: &str) -> Result<u16, TransportError> {
 }
 
 fn origin_header_matches(allowed: &str, presented: &str) -> bool {
+    if allowed.starts_with("http://127.0.0.1:") {
+        return allowed == presented && admit_allowed_origin(allowed).is_ok();
+    }
     match (parse_https_origin(allowed), parse_https_origin(presented)) {
         (Ok(left), Ok(right)) => left == right,
         _ => false,
@@ -362,6 +352,8 @@ mod io {
         ready: Condvar,
         closed: AtomicBool,
         pending_sends: Mutex<HashMap<LanHostPeerId, usize>>,
+        #[cfg(test)]
+        wait_entered: Mutex<Option<std_mpsc::Sender<()>>>,
     }
 
     impl Shared {
@@ -371,6 +363,15 @@ mod io {
                 ready: Condvar::new(),
                 closed: AtomicBool::new(false),
                 pending_sends: Mutex::new(HashMap::new()),
+                #[cfg(test)]
+                wait_entered: Mutex::new(None),
+            }
+        }
+
+        #[cfg(test)]
+        fn note_wait_event_entered(&self) {
+            if let Some(tx) = self.wait_entered.lock().unwrap().take() {
+                let _ = tx.send(());
             }
         }
 
@@ -387,6 +388,13 @@ mod io {
 
         fn pop_event(&self) -> Option<LanHostEvent> {
             self.events.lock().unwrap().pop_front()
+        }
+
+        fn mark_closed(&self) {
+            let events = self.events.lock().unwrap();
+            self.closed.store(true, Ordering::SeqCst);
+            drop(events);
+            self.ready.notify_all();
         }
     }
 
@@ -535,25 +543,30 @@ mod io {
             self.shutdown();
         }
 
+        /// Signal the worker to stop. Usable while the host is held behind [`Arc`].
+        pub fn request_stop(&self) {
+            if let Some(stop) = self.stop.as_ref() {
+                let _ = stop.send(true);
+            }
+        }
+
         pub fn try_recv(&self) -> Option<LanHostEvent> {
             self.shared.pop_event()
         }
 
         /// Block until a host event. The worker wakes this waiter; callers never sleep-poll.
         pub fn wait_event(&self) -> Option<LanHostEvent> {
+            let mut events = self.shared.events.lock().unwrap();
             loop {
-                if let Some(event) = self.shared.pop_event() {
+                if let Some(event) = events.pop_front() {
                     return Some(event);
                 }
                 if self.shared.closed.load(Ordering::SeqCst) {
-                    return self.shared.pop_event();
+                    return None;
                 }
-                let guard = self.shared.events.lock().unwrap();
-                if !guard.is_empty() {
-                    drop(guard);
-                    continue;
-                }
-                drop(self.shared.ready.wait(guard).unwrap());
+                #[cfg(test)]
+                self.shared.note_wait_event_entered();
+                events = self.shared.ready.wait(events).unwrap();
             }
         }
 
@@ -593,8 +606,17 @@ mod io {
             if let Some(join) = self.join.take() {
                 let _ = join.join();
             }
-            self.shared.closed.store(true, Ordering::SeqCst);
-            self.shared.ready.notify_all();
+            self.shared.mark_closed();
+        }
+
+        #[cfg(test)]
+        pub(crate) fn arm_wait_event_entered(&self, tx: std_mpsc::Sender<()>) {
+            *self.shared.wait_entered.lock().unwrap() = Some(tx);
+        }
+
+        #[cfg(test)]
+        pub(crate) fn observe_wait_event_blocked(&self) {
+            drop(self.shared.events.lock().unwrap());
         }
     }
 
@@ -713,8 +735,7 @@ mod io {
             let _ = tx.try_send(PeerCmd::Close);
         }
         let _ = shared.push_event(LanHostEvent::Closed);
-        shared.closed.store(true, Ordering::SeqCst);
-        shared.ready.notify_all();
+        shared.mark_closed();
     }
 
     fn decrement_pending(shared: &Shared, peer: LanHostPeerId) {
@@ -968,6 +989,16 @@ mod tests {
             admit_allowed_origin("https://10.0.0.8:4433/room"),
             Err(TransportError::InvalidUrl)
         );
+        assert!(admit_allowed_origin("http://127.0.0.1:4288").is_ok());
+        assert!(admit_allowed_origin("http://127.0.0.1:4288/path").is_err());
+        assert!(!origin_header_matches(
+            "http://127.0.0.1:4288",
+            "http://127.0.0.1:4292"
+        ));
+        assert!(!origin_header_matches(
+            "https://127.0.0.1:4288",
+            "http://127.0.0.1:4288"
+        ));
         assert!(admit_allowed_origin("https://[fd00::8]:4433").is_ok());
         assert!(origin_header_matches(
             "https://10.0.0.8:4433",
@@ -1017,7 +1048,9 @@ mod tests {
         use std::fs;
         use std::path::PathBuf;
         use std::process::Command;
+        use std::sync::mpsc;
         use std::sync::Arc;
+        use std::thread;
         use std::time::{Duration, SystemTime, UNIX_EPOCH};
         use tokio::net::TcpStream;
         use tokio_rustls::TlsConnector;
@@ -1266,6 +1299,42 @@ mod tests {
                 }
             }
             host.close_peer(peer).ok();
+        }
+
+        #[test]
+        fn arc_request_stop_wakes_blocked_wait_event() {
+            let pki = mint_pki();
+            let host = Arc::new(bind_host(&pki));
+            while let Some(event) = host.try_recv() {
+                assert_ne!(
+                    event,
+                    LanHostEvent::Closed,
+                    "bind_host produced Closed before request_stop"
+                );
+            }
+
+            let (entered_tx, entered_rx) = mpsc::channel();
+            host.arm_wait_event_entered(entered_tx);
+
+            let waiter_host = Arc::clone(&host);
+            let (done_tx, done_rx) = mpsc::sync_channel(1);
+            let waiter = thread::spawn(move || {
+                let first = waiter_host.wait_event();
+                let second = waiter_host.wait_event();
+                let _ = done_tx.send((first, second));
+            });
+            entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("waiter did not enter wait_event");
+            host.observe_wait_event_blocked();
+            host.request_stop();
+            let (first, second) = done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("request_stop did not wake blocked wait_event");
+            waiter.join().unwrap();
+            assert_eq!(first, Some(LanHostEvent::Closed));
+            assert_eq!(second, None);
+            assert_eq!(host.wait_event(), None);
         }
 
         #[test]

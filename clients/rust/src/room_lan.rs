@@ -69,6 +69,9 @@ pub struct LanConfig {
     pub encoding: Encoding,
     pub frame_cap: FrameCap,
     pub auto_reconnect: bool,
+    /// Optional origin port for interoperating with the game's loopback UI.
+    /// Does not change the peer URL, TLS pin or Protobuf negotiation.
+    pub loopback_origin_port: Option<std::num::NonZeroU16>,
 }
 
 impl LanConfig {
@@ -79,6 +82,7 @@ impl LanConfig {
             encoding: Encoding::StrictProtobuf,
             frame_cap: FrameCap::PeerRoom,
             auto_reconnect: true,
+            loopback_origin_port: None,
         }
     }
 
@@ -89,6 +93,7 @@ impl LanConfig {
             encoding: Encoding::StrictProtobuf,
             frame_cap: FrameCap::PeerLink,
             auto_reconnect: true,
+            loopback_origin_port: None,
         }
     }
 
@@ -1383,6 +1388,13 @@ mod io {
             .as_str()
             .into_client_request()
             .map_err(|_| TransportError::InvalidUrl)?;
+        if let Some(port) = config.loopback_origin_port {
+            request.headers_mut().insert(
+                "Origin",
+                HeaderValue::from_str(&format!("http://127.0.0.1:{port}"))
+                    .map_err(|_| TransportError::InvalidUrl)?,
+            );
+        }
         let offered = offer_protocols(config.encoding).join(", ");
         request.headers_mut().insert(
             "Sec-WebSocket-Protocol",
