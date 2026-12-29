@@ -14,7 +14,9 @@ use crate::{
     room_mesh::{stun_only_servers, EventWait, LinkDriver, MeshEvent, PeerLink},
     room_policy::{negotiate_member_policies, RoomPolicy},
     room_signal::{decode_arena_signal, encode_arena_signal, SignalEvent, SignalSession},
-    room_transport::{Encoding, IceConfig, RoomConfig, RoomMode},
+    room_transport::{
+        Encoding, IceConfig, RoomConfig, RoomMode, MAX_SEATS, SIGNAL_QUEUE,
+    },
     rooms::{LanConfig, LanHostEvent, LanHostPeerId},
 };
 use std::{
@@ -32,6 +34,12 @@ const ICE_ATTEMPT: Duration = Duration::from_millis(crate::room_mesh::DIRECT_FAL
 pub(super) const ADMISSION_TIMEOUT: Duration = Duration::from_secs(42);
 const PREFIX: &str = "cascade:";
 const LAN_READY: &str = "cascade:lan-ready";
+/// Aggregate play/ICE command queue. One full mesh drain can emit
+/// [`SIGNAL_QUEUE`] signals on every seat; keep that burst bounded.
+const CASCADE_COMMAND_QUEUE: usize = SIGNAL_QUEUE * MAX_SEATS as usize;
+/// One admitted LAN/WAN seat can receive a full-room ICE fanout before the
+/// driver drains. Bound the inbound event queue to the same mesh burst.
+const CASCADE_INBOUND_QUEUE: usize = SIGNAL_QUEUE * MAX_SEATS as usize;
 
 /// Caller-configured WAN signaling service. The URL comes from trusted product
 /// configuration. An invitation cannot supply or override the relay policy.
@@ -172,7 +180,7 @@ impl CascadeRoom {
     }
 
     pub(super) fn launch(self, output: SyncSender<Message>) -> Result<CascadeLink, RoomError> {
-        let (tx, rx) = asynchronous::channel(128);
+        let (tx, rx) = asynchronous::channel(CASCADE_COMMAND_QUEUE);
         let (stop, mut stopped) = watch::channel(false);
         let ice = self
             .wan
@@ -237,6 +245,10 @@ impl CascadeLink {
         }
     }
 
+    pub(super) fn admission_open(&self) -> bool {
+        !*self.stop.borrow()
+    }
+
     pub(super) fn close_admission(&self) {
         self.stop.send_if_modified(|stopped| {
             if *stopped {
@@ -248,6 +260,9 @@ impl CascadeLink {
     }
 
     pub(super) fn send(&self, seat: u8, bytes: Vec<u8>) -> Result<(), RoomError> {
+        if !self.admission_open() {
+            return Err(RoomError::Closed);
+        }
         self.commands
             .try_send(SendFrame { seat, bytes })
             .map_err(|error| match error {
@@ -615,7 +630,7 @@ async fn try_lan(
 ) -> Result<LanClient, RoomError> {
     let session = RoomSession::connect_lan_with_policy(config, consent.policy, false)?;
     let subscription = session.subscribe();
-    let (tx, mut events) = asynchronous::channel(32);
+    let (tx, mut events) = asynchronous::channel(CASCADE_INBOUND_QUEUE);
     std::thread::Builder::new()
         .name("room-play-cascade-lan".into())
         .spawn(move || {
@@ -799,7 +814,7 @@ async fn host(
 ) -> Result<(), RoomError> {
     let mut admission = Roster::new(invitation.count);
     let _discovery = advertise_host(&invitation, &lan);
-    let (lan_tx, mut lan_rx) = asynchronous::channel(128);
+    let (lan_tx, mut lan_rx) = asynchronous::channel(CASCADE_INBOUND_QUEUE);
     for (index, listener) in lan.iter().enumerate() {
         let socket = listener.socket();
         let tx = lan_tx.clone();
@@ -934,7 +949,13 @@ async fn host(
                 let Some(item) = command else { return Ok(()); };
                 let member = admission.get(item.seat).ok_or(RoomError::InvalidCommand)?;
                 match member.address {
-                    Address::Lan(index, peer) => lan[index].socket().send(peer, item.bytes).map_err(transport_error)?,
+                    Address::Lan(index, peer) => {
+                        lan[index]
+                            .socket()
+                            .send_when_ready(peer, item.bytes)
+                            .await
+                            .map_err(transport_error)?;
+                    }
                     Address::Wan(slot) => {
                         let edge = edges.get_mut(&slot).ok_or(RoomError::NotReady)?;
                         match edge.route {
@@ -1286,6 +1307,100 @@ mod tests {
             CascadeRoom::join(guest_invite, RoomPolicy::Auto, vec![live], None, None).unwrap(),
         );
         assert_eq!(host.step(3).await.2, guest.step(3).await.2);
+    }
+
+    #[tokio::test]
+    async fn eight_lan_seats_admit_loaded_input_before_the_first_frame() {
+        let (socket, pin) = cascade_lan_host();
+        let invite = invitation(8)
+            .with_lan(vec![socket.invite_url()], Some(pin))
+            .unwrap();
+        let mut host = Player::launch(
+            CascadeRoom::create(
+                invite.clone(),
+                RoomPolicy::Auto,
+                vec![LanRoom::new(socket)],
+                None,
+            )
+            .unwrap(),
+        );
+        let mut guests = (0..7)
+            .map(|_| {
+                Player::launch(
+                    CascadeRoom::join(invite.clone(), RoomPolicy::Auto, Vec::new(), None, None)
+                        .unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        host.control
+            .send(Action::Input([1000, 600, 0, 0]))
+            .unwrap();
+        for guest in &guests {
+            guest
+                .control
+                .send(Action::Input([1000, 600, 0, 0]))
+                .unwrap();
+        }
+        let (host_seat, host_direct, _) = host.step(1).await;
+        let mut seats = vec![host_seat];
+        assert!(host_direct);
+        for guest in &mut guests {
+            let (seat, direct, _) = guest.step(1).await;
+            assert!(direct);
+            seats.push(seat);
+        }
+        seats.sort_unstable();
+        assert_eq!(seats, (0..8).collect::<Vec<_>>());
+        let frame = host.step_in_generation(1, 6).await;
+        for guest in &mut guests {
+            assert_eq!(guest.step_in_generation(1, 6).await, frame);
+        }
+    }
+
+    #[tokio::test]
+    async fn cascade_command_queue_covers_seven_by_seven_ice_bursts() {
+        let guests = usize::from(MAX_SEATS - 1);
+        let directed = guests * guests;
+        let pending_burst = crate::room_transport::PENDING_QUEUE * guests;
+        assert!(CASCADE_COMMAND_QUEUE >= directed);
+        assert!(CASCADE_COMMAND_QUEUE >= pending_burst);
+        assert!(CASCADE_INBOUND_QUEUE >= directed);
+        assert!(CASCADE_INBOUND_QUEUE >= pending_burst);
+        assert_eq!(CASCADE_COMMAND_QUEUE, SIGNAL_QUEUE * MAX_SEATS as usize);
+        assert_eq!(CASCADE_INBOUND_QUEUE, SIGNAL_QUEUE * MAX_SEATS as usize);
+
+        let (cmd_tx, mut cmd_rx) = asynchronous::channel(CASCADE_COMMAND_QUEUE);
+        for index in 0..directed.max(pending_burst) {
+            cmd_tx
+                .try_send(SendFrame {
+                    seat: (index % guests) as u8 + 1,
+                    bytes: vec![index as u8, 7],
+                })
+                .unwrap_or_else(|_| panic!("cascade command burst dropped frame {index}"));
+        }
+        let mut seen = 0usize;
+        while seen < directed.max(pending_burst) {
+            let frame = cmd_rx.recv().await.expect("cascade command queue closed");
+            assert_eq!(frame.bytes, vec![seen as u8, 7]);
+            seen += 1;
+        }
+
+        let (in_tx, mut in_rx) = asynchronous::channel(CASCADE_INBOUND_QUEUE);
+        for index in 0..directed {
+            in_tx
+                .try_send(frame((index % guests) as u8 + 1, vec![index as u8, 9]))
+                .unwrap_or_else(|_| panic!("cascade inbound burst dropped frame {index}"));
+        }
+        let mut inbound = 0usize;
+        while inbound < directed {
+            match in_rx.recv().await {
+                Some(RoomEvent::Frame { bytes, .. }) => {
+                    assert_eq!(bytes, vec![inbound as u8, 9]);
+                    inbound += 1;
+                }
+                other => panic!("expected inbound ICE frame, got {other:?}"),
+            }
+        }
     }
 
     #[tokio::test]

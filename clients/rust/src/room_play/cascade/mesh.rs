@@ -138,24 +138,7 @@ impl PlayMesh {
         {
             return Err(RoomError::NotReady);
         }
-        for command in self.mesh.drain_commands() {
-            match command {
-                MeshCommand::SendSignal { seat, text } => {
-                    let (target, numbered) = if self.seat == 0 { (seat, 0) } else { (0, seat) };
-                    relay(target, format!("{MESH_PREFIX}edge:{numbered}:{text}"))?;
-                }
-                MeshCommand::CloseAdmission => {
-                    if self.seat == 0 {
-                        self.ready |= 1;
-                    } else {
-                        relay(0, format!("{MESH_PREFIX}ready"))?;
-                    }
-                    self.heartbeat = Some(Instant::now() + KEEPALIVE_INTERVAL);
-                }
-                MeshCommand::CloseLink => return Err(RoomError::Closed),
-                _ => {}
-            }
-        }
+        self.relay_commands(relay)?;
         if self.seat == 0
             && !self.active()
             && self.ready == self.full()
@@ -240,10 +223,66 @@ impl PlayMesh {
                 }
                 MeshEvent::Dropped { .. } | MeshEvent::Closed => return Err(RoomError::Closed),
                 MeshEvent::Failed(error) => return Err(transport_error(error)),
+                MeshEvent::AdmissionDropped
+                | MeshEvent::Linked { .. }
+                | MeshEvent::Route(_)
+                | MeshEvent::Signal(_)
+                | MeshEvent::Open
+                | MeshEvent::Host { .. }
+                    if self.active() => {}
                 _ => {}
             }
         }
         Ok(self.seat == 0 && self.acknowledged == self.full())
+    }
+
+    fn relay_commands(
+        &mut self,
+        relay: impl Fn(u8, String) -> Result<(), RoomError>,
+    ) -> Result<(), RoomError> {
+        let commands = self.mesh.drain_commands();
+        let mut index = 0;
+        while index < commands.len() {
+            if matches!(commands[index], MeshCommand::SendSignal { .. }) {
+                let start = index;
+                index += 1;
+                while index < commands.len()
+                    && matches!(commands[index], MeshCommand::SendSignal { .. })
+                {
+                    index += 1;
+                }
+                self.relay_signals_fair(&commands[start..index], &relay)?;
+                continue;
+            }
+            match &commands[index] {
+                MeshCommand::SendSignal { .. } => unreachable!(),
+                MeshCommand::CloseAdmission if self.active() => {}
+                MeshCommand::CloseAdmission => {
+                    if self.seat == 0 {
+                        self.ready |= 1;
+                    } else {
+                        relay(0, format!("{MESH_PREFIX}ready"))?;
+                    }
+                    self.heartbeat = Some(Instant::now() + KEEPALIVE_INTERVAL);
+                }
+                MeshCommand::CloseLink => return Err(RoomError::Closed),
+                _ => {}
+            }
+            index += 1;
+        }
+        Ok(())
+    }
+
+    fn relay_signals_fair(
+        &self,
+        commands: &[MeshCommand],
+        relay: &impl Fn(u8, String) -> Result<(), RoomError>,
+    ) -> Result<(), RoomError> {
+        for (seat, text) in fair_signal_refs(commands) {
+            let (target, numbered) = if self.seat == 0 { (seat, 0) } else { (0, seat) };
+            relay(target, format!("{MESH_PREFIX}edge:{numbered}:{text}"))?;
+        }
+        Ok(())
     }
 
     fn activate(&mut self) {
@@ -313,5 +352,58 @@ impl PlayMesh {
 impl Drop for PlayMesh {
     fn drop(&mut self) {
         let _ = self.mesh.close();
+    }
+}
+
+/// Round-robin ICE/bootstrap signals by mesh seat. Every drained signal is kept.
+fn fair_signal_refs(commands: &[MeshCommand]) -> Vec<(u8, &str)> {
+    let mut by_seat: BTreeMap<u8, VecDeque<&str>> = BTreeMap::new();
+    for command in commands {
+        let MeshCommand::SendSignal { seat, text } = command else {
+            continue;
+        };
+        by_seat.entry(*seat).or_default().push_back(text);
+    }
+    let mut ordered = Vec::new();
+    loop {
+        let mut progressed = false;
+        for (seat, pending) in &mut by_seat {
+            let Some(text) = pending.pop_front() else {
+                continue;
+            };
+            progressed = true;
+            ordered.push((*seat, text));
+        }
+        if !progressed {
+            return ordered;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::room_transport::MAX_SEATS;
+
+    #[test]
+    fn fair_signal_fanout_round_robins_seven_by_seven_without_dropping() {
+        let guests = MAX_SEATS - 1;
+        let mut commands = Vec::new();
+        for seat in 1..=guests {
+            for signal in 0..guests {
+                commands.push(MeshCommand::SendSignal {
+                    seat,
+                    text: format!("{seat}:{signal}"),
+                });
+            }
+        }
+        let ordered = fair_signal_refs(&commands);
+        assert_eq!(ordered.len(), usize::from(guests) * usize::from(guests));
+        for (index, (seat, text)) in ordered.iter().enumerate() {
+            let wave = index / usize::from(guests);
+            let slot = index % usize::from(guests);
+            assert_eq!(*seat, slot as u8 + 1);
+            assert_eq!(*text, format!("{}:{wave}", slot as u8 + 1));
+        }
     }
 }

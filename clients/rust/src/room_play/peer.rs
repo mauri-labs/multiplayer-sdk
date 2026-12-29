@@ -15,6 +15,14 @@ use std::{
 };
 
 const ELECTION_TIMEOUT: Duration = Duration::from_secs(3);
+/// Hold ICE/ready that races mesh start. Sized for a full 7×7 bootstrap burst.
+const MESH_PENDING_CAP: usize =
+    crate::room_transport::SIGNAL_QUEUE * crate::room_transport::MAX_SEATS as usize;
+
+fn queue_overflow(error: &RoomError) -> bool {
+    matches!(error, RoomError::QueueFull)
+        || matches!(error, RoomError::Transport(reason) if reason == "queue full")
+}
 
 /// Transport used to bootstrap a peer room.
 pub enum PeerPath {
@@ -133,7 +141,11 @@ impl Driver {
             _ => client()?.send_reliable(bytes),
         };
         let send_bootstrap = |dest, text: String| {
-            cascade_link.ok_or(RoomError::NotReady)?.send(
+            let link = cascade_link.ok_or(RoomError::NotReady)?;
+            if !link.admission_open() {
+                return Ok(());
+            }
+            link.send(
                 dest,
                 encode_arena_signal(&text).map_err(|_| RoomError::Protocol)?,
             )
@@ -164,6 +176,9 @@ impl Driver {
         let mut overlay = None::<PlayMesh>;
         let mut overlay_attempted = false;
         let mut overlay_events = VecDeque::new();
+        // ICE/ready can race the start signal on a loaded star. Hold those
+        // bootstrap lines until this seat has a mesh to apply them.
+        let mut mesh_pending = VecDeque::<(u8, String)>::new();
         let mut fallback = false;
         let mut last = None;
         let mut last_sent = None;
@@ -184,7 +199,7 @@ impl Driver {
                 match mesh.pump(send_bootstrap, &mut overlay_events) {
                     Ok(true) => cascade_link.ok_or(RoomError::Protocol)?.close_admission(),
                     Ok(false) => {}
-                    Err(error) if mesh.active() => return Err(error),
+                    Err(error) if mesh.active() || queue_overflow(&error) => return Err(error),
                     Err(_) => {
                         if creator {
                             for seat in 1..count {
@@ -204,8 +219,22 @@ impl Driver {
             });
             let mesh_wake = overlay.as_ref().and_then(PlayMesh::deadline);
             let wake = simulation_wake.into_iter().chain(mesh_wake).min();
+            let hold_cascade = cascade
+                && count > 2
+                && !creator
+                && mesh_host
+                && seq.tick() == 0
+                && !fallback
+                && !overlay.as_ref().is_some_and(PlayMesh::active)
+                && !(overlay_attempted && overlay.is_none());
+            let flush_input = last.is_some()
+                && started
+                && election.is_none()
+                && (count == 2 || direct || fallback || seq.tick() > 0)
+                && !hold_cascade;
             let next = match overlay_events.pop_front() {
                 Some(event) => Ok(Message::network(event)),
+                None if flush_input => Ok(Message::MeshWake),
                 None => self.wait(wake),
             };
             if matches!(next, Err(RecvTimeoutError::Timeout))
@@ -222,7 +251,10 @@ impl Driver {
                     }
                     match &transport {
                         PlayTransport::Listener(listener) => return listener.send(dest, bytes),
-                        PlayTransport::Cascade(link) => return link.send(dest, bytes),
+                        PlayTransport::Cascade(link) if link.admission_open() => {
+                            return link.send(dest, bytes)
+                        }
+                        PlayTransport::Cascade(_) => return Err(RoomError::Closed),
                         _ => {}
                     }
                     if via_relay {
@@ -343,8 +375,21 @@ impl Driver {
                                         link.mesh_ice(text == "start:wan"),
                                         self.tx.clone(),
                                     ) {
-                                        Ok(mesh) => overlay = Some(mesh),
-                                        Err(_) => send_bootstrap(0, format!("{MESH_PREFIX}abort"))?,
+                                        Ok(mesh) => {
+                                            overlay = Some(mesh);
+                                            while let Some((from, pending)) =
+                                                mesh_pending.pop_front()
+                                            {
+                                                overlay
+                                                    .as_mut()
+                                                    .ok_or(RoomError::Protocol)?
+                                                    .bootstrap(from, &pending, send_bootstrap)?;
+                                            }
+                                        }
+                                        Err(_) => {
+                                            mesh_pending.clear();
+                                            send_bootstrap(0, format!("{MESH_PREFIX}abort"))?;
+                                        }
                                     }
                                 } else if let Some(mesh) = overlay.as_mut() {
                                     if text == "abort" && !mesh.active() {
@@ -360,6 +405,11 @@ impl Driver {
                                     } else {
                                         mesh.bootstrap(seat, &text, send_bootstrap)?;
                                     }
+                                } else if !creator && sent_ready && !overlay_attempted {
+                                    if mesh_pending.len() >= MESH_PENDING_CAP {
+                                        return Err(RoomError::QueueFull);
+                                    }
+                                    mesh_pending.push_back((seat, text));
                                 }
                                 continue;
                             }
@@ -443,12 +493,16 @@ impl Driver {
                             && seat != local
                             && ready & (1 << seat) != 0
                         {
-                            input(
-                                &mut seq,
-                                seat,
-                                msg["seq"].as_u64().ok_or(RoomError::Protocol)?,
-                                &msg["payload"],
-                            )?;
+                            let n = msg["seq"].as_u64().ok_or(RoomError::Protocol)?;
+                            // Admission-star controls can arrive after the same
+                            // or a newer sequence already landed on the mesh.
+                            if cascade
+                                && seq.generation() == 1
+                                && n <= seq.input_seq(seat).map_err(|_| RoomError::Protocol)?
+                            {
+                                continue;
+                            }
+                            input(&mut seq, seat, n, &msg["payload"])?;
                         } else if kind == "state" && local != owner && sent_ready {
                             if direct && count > 2 && seat != owner {
                                 // Packets already queued on a superseded authority edge
@@ -523,7 +577,10 @@ impl Driver {
                         last = last.or(last_sent);
                     }
                     RoomEvent::Failed(_) | RoomEvent::Closed | RoomEvent::PeerClosed { .. }
-                        if overlay.as_ref().is_some_and(PlayMesh::active) => {}
+                        if overlay.as_ref().is_some_and(PlayMesh::active) =>
+                    {
+                        // Admission close after commit is expected. Keep mesh frames.
+                    }
                     RoomEvent::Failed(error) => return Err(error),
                     RoomEvent::Closed | RoomEvent::PeerClosed { .. } => {
                         return Err(RoomError::Closed)
@@ -594,20 +651,35 @@ impl Driver {
             }
             if started && election.is_none() && (count == 2 || direct || fallback || seq.tick() > 0)
             {
-                if let Some(axes) = last.take() {
-                    last_sent = Some(axes);
-                    input_seq += 1;
-                    let payload = controls(&axes);
-                    if local == owner {
-                        input(&mut seq, local, input_seq, &payload)?;
-                    } else {
-                        send(
-                            owner,
-                            codec
-                                .encode(&json!({"type":"input","seq":input_seq,"payload":payload}))
-                                .map_err(|_| RoomError::Protocol)?,
-                            overlay.as_mut(),
-                        )?;
+                // A cascade can cut over to the mesh before tick one. Keep guest
+                // controls local until that commit, an abort back to the star,
+                // or the first authority frame.
+                let hold_cascade = cascade
+                    && count > 2
+                    && !creator
+                    && mesh_host
+                    && seq.tick() == 0
+                    && !fallback
+                    && !overlay.as_ref().is_some_and(PlayMesh::active)
+                    && !(overlay_attempted && overlay.is_none());
+                if !hold_cascade {
+                    if let Some(axes) = last.take() {
+                        last_sent = Some(axes);
+                        input_seq += 1;
+                        let payload = controls(&axes);
+                        if local == owner {
+                            input(&mut seq, local, input_seq, &payload)?;
+                        } else {
+                            send(
+                                owner,
+                                codec
+                                    .encode(
+                                        &json!({"type":"input","seq":input_seq,"payload":payload}),
+                                    )
+                                    .map_err(|_| RoomError::Protocol)?,
+                                overlay.as_mut(),
+                            )?;
+                        }
                     }
                 }
             }

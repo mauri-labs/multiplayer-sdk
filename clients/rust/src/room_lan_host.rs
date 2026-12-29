@@ -7,7 +7,9 @@
 //! WebSocket peers that negotiate `arena.protobuf.v1`, and publishes
 //! connect / binary / close events. Frames follow the peer-room 16 KiB
 //! cap (or the peer-link 64 KiB cap) and per-peer send queues hold at
-//! most [`crate::room_transport::PENDING_QUEUE`] frames.
+//! most [`crate::room_transport::PENDING_QUEUE`] frames. The shared host
+//! command queue holds [`LAN_HOST_CMD_QUEUE`] slots so every admitted peer
+//! can occupy its per-peer allowance without exhausting the aggregate.
 //!
 //! rustls performs TLS. tokio-tungstenite performs the WebSocket
 //! handshake and framing. There is no custom cryptography, no
@@ -35,6 +37,8 @@ use std::time::Duration;
 
 /// Bounded pending host events across all admitted peers.
 pub const LAN_HOST_EVENT_QUEUE: usize = PENDING_QUEUE * MAX_SEATS as usize;
+/// Shared host command queue. Sized for every seat's per-peer send allowance.
+pub const LAN_HOST_CMD_QUEUE: usize = PENDING_QUEUE * MAX_SEATS as usize;
 
 /// One-shot TLS/WebSocket handshake deadline. Not a racing tick.
 pub const LAN_HOST_HANDSHAKE_TIMEOUT: Duration = GRID_CONNECT_TIMEOUT;
@@ -252,8 +256,8 @@ mod io {
     use super::{
         admit_invite_endpoint, admit_trusted_lan_interface, origin_header_matches, request_path,
         select_strict_protocol, validate_host_frame, LanHostEvent, LanHostPeerId,
-        LanInviteEndpoint, LAN_HOST_EVENT_QUEUE, LAN_HOST_HANDSHAKE_TIMEOUT,
-        LAN_HOST_WRITE_TIMEOUT,
+        LanInviteEndpoint, LAN_HOST_CMD_QUEUE, LAN_HOST_EVENT_QUEUE,
+        LAN_HOST_HANDSHAKE_TIMEOUT, LAN_HOST_WRITE_TIMEOUT,
     };
     use crate::room_clock::MonoInstant;
     use crate::room_lan::FrameCap;
@@ -269,7 +273,7 @@ mod io {
     use tokio::io::{AsyncRead, AsyncWrite};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::runtime::Builder;
-    use tokio::sync::{mpsc, watch};
+    use tokio::sync::{mpsc, watch, Notify};
     use tokio_rustls::TlsAcceptor;
     use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
     use tokio_tungstenite::tungstenite::http::HeaderValue;
@@ -352,19 +356,31 @@ mod io {
         ready: Condvar,
         closed: AtomicBool,
         pending_sends: Mutex<HashMap<LanHostPeerId, usize>>,
+        send_ready: Notify,
         #[cfg(test)]
         wait_entered: Mutex<Option<std_mpsc::Sender<()>>>,
+        #[cfg(test)]
+        cmd_hold: watch::Sender<bool>,
+        #[cfg(test)]
+        cmd_held: Mutex<Option<std_mpsc::Sender<()>>>,
     }
 
     impl Shared {
         fn new() -> Self {
+            #[cfg(test)]
+            let (cmd_hold, _) = watch::channel(false);
             Self {
                 events: Mutex::new(VecDeque::new()),
                 ready: Condvar::new(),
                 closed: AtomicBool::new(false),
                 pending_sends: Mutex::new(HashMap::new()),
+                send_ready: Notify::new(),
                 #[cfg(test)]
                 wait_entered: Mutex::new(None),
+                #[cfg(test)]
+                cmd_hold,
+                #[cfg(test)]
+                cmd_held: Mutex::new(None),
             }
         }
 
@@ -395,7 +411,14 @@ mod io {
             self.closed.store(true, Ordering::SeqCst);
             drop(events);
             self.ready.notify_all();
+            self.send_ready.notify_waiters();
         }
+    }
+
+    enum QueueSend {
+        PeerFull(Vec<u8>),
+        CmdFull(Vec<u8>),
+        Failed(TransportError),
     }
 
     /// Event-driven LAN host. The worker waits on accept, peer I/O, or a command.
@@ -421,11 +444,13 @@ mod io {
             if addr.ip() != bind.ip() {
                 return Err(TransportError::InvalidUrl);
             }
-            let (tx, rx) = mpsc::channel(PENDING_QUEUE);
+            let (tx, rx) = mpsc::channel(LAN_HOST_CMD_QUEUE);
             let (stop, stop_rx) = watch::channel(false);
             let (ready_tx, ready_rx) = std_mpsc::sync_channel(1);
             let shared = Arc::new(Shared::new());
             let worker_shared = Arc::clone(&shared);
+            #[cfg(test)]
+            let cmd_hold_rx = shared.cmd_hold.subscribe();
             let identity = Arc::clone(&config.identity);
             let invite = config.invite.clone();
             let frame_cap = config.frame_cap;
@@ -446,6 +471,8 @@ mod io {
                         frame_cap,
                         rx,
                         stop_rx,
+                        #[cfg(test)]
+                        cmd_hold_rx,
                         ready_tx,
                         worker_shared,
                     ));
@@ -498,29 +525,76 @@ mod io {
 
         pub fn send(&self, peer: LanHostPeerId, bytes: Vec<u8>) -> Result<(), TransportError> {
             validate_host_frame(self.frame_cap, &bytes)?;
+            self.try_queue_send(peer, bytes).map_err(|fail| match fail {
+                QueueSend::PeerFull(_) | QueueSend::CmdFull(_) => TransportError::QueueFull,
+                QueueSend::Failed(err) => err,
+            })
+        }
+
+        /// Queue a frame, waiting for a free per-peer slot. Registers before the
+        /// slot check so a write decrement cannot lose the wakeup. Waits only
+        /// after [`TransportError::QueueFull`].
+        pub async fn send_when_ready(
+            &self,
+            peer: LanHostPeerId,
+            bytes: Vec<u8>,
+        ) -> Result<(), TransportError> {
+            validate_host_frame(self.frame_cap, &bytes)?;
+            let deadline = tokio::time::Instant::now() + LAN_HOST_WRITE_TIMEOUT;
+            let mut bytes = bytes;
+            loop {
+                let notified = self.shared.send_ready.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                match self.try_queue_send(peer, bytes) {
+                    Ok(()) => return Ok(()),
+                    Err(QueueSend::PeerFull(pending) | QueueSend::CmdFull(pending)) => {
+                        bytes = pending;
+                        match tokio::time::timeout_at(deadline, notified).await {
+                            Ok(()) => {}
+                            Err(_) => return Err(TransportError::QueueFull),
+                        }
+                    }
+                    Err(QueueSend::Failed(err)) => return Err(err),
+                }
+            }
+        }
+
+        fn try_queue_send(
+            &self,
+            peer: LanHostPeerId,
+            bytes: Vec<u8>,
+        ) -> Result<(), QueueSend> {
             if self.shared.closed.load(Ordering::SeqCst) {
-                return Err(TransportError::Closed);
+                return Err(QueueSend::Failed(TransportError::Closed));
             }
             {
                 let mut pending = self.shared.pending_sends.lock().unwrap();
-                let slot = pending.get_mut(&peer).ok_or(TransportError::Closed)?;
+                let slot = pending
+                    .get_mut(&peer)
+                    .ok_or(QueueSend::Failed(TransportError::Closed))?;
                 if *slot >= PENDING_QUEUE {
-                    return Err(TransportError::QueueFull);
+                    return Err(QueueSend::PeerFull(bytes));
                 }
                 *slot += 1;
             }
-            let tx = self.tx.as_ref().ok_or(TransportError::Closed)?;
+            let Some(tx) = self.tx.as_ref() else {
+                release_pending_slot(&self.shared, peer);
+                return Err(QueueSend::Failed(TransportError::Closed));
+            };
             match tx.try_send(HostCmd::Send { peer, bytes }) {
                 Ok(()) => Ok(()),
-                Err(err) => {
-                    let mut pending = self.shared.pending_sends.lock().unwrap();
-                    if let Some(slot) = pending.get_mut(&peer) {
-                        *slot = slot.saturating_sub(1);
-                    }
-                    Err(match err {
-                        mpsc::error::TrySendError::Full(_) => TransportError::QueueFull,
-                        mpsc::error::TrySendError::Closed(_) => TransportError::Closed,
-                    })
+                Err(mpsc::error::TrySendError::Full(HostCmd::Send { bytes, .. })) => {
+                    release_pending_slot(&self.shared, peer);
+                    Err(QueueSend::CmdFull(bytes))
+                }
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    release_pending_slot(&self.shared, peer);
+                    Err(QueueSend::Failed(TransportError::QueueFull))
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    release_pending_slot(&self.shared, peer);
+                    Err(QueueSend::Failed(TransportError::Closed))
                 }
             }
         }
@@ -618,6 +692,12 @@ mod io {
         pub(crate) fn observe_wait_event_blocked(&self) {
             drop(self.shared.events.lock().unwrap());
         }
+
+        #[cfg(test)]
+        pub(crate) fn hold_commands(&self, hold: bool, held: Option<std_mpsc::Sender<()>>) {
+            *self.shared.cmd_held.lock().unwrap() = held;
+            let _ = self.shared.cmd_hold.send(hold);
+        }
     }
 
     impl Drop for LanHost {
@@ -633,6 +713,7 @@ mod io {
         frame_cap: FrameCap,
         mut rx: mpsc::Receiver<HostCmd>,
         mut stop: watch::Receiver<bool>,
+        #[cfg(test)] mut cmd_hold: watch::Receiver<bool>,
         ready: std_mpsc::SyncSender<Result<(), TransportError>>,
         shared: Arc<Shared>,
     ) {
@@ -661,15 +742,25 @@ mod io {
                         break;
                     }
                 }
-                cmd = rx.recv() => {
+                #[cfg(test)]
+                changed = cmd_hold.changed() => {
+                    let _ = changed;
+                    if *cmd_hold.borrow() {
+                        if let Some(tx) = shared.cmd_held.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                    }
+                }
+                cmd = rx.recv(), if command_recv_enabled(&shared) => {
                     match cmd {
                         Some(HostCmd::Send { peer, bytes }) => {
-                            decrement_pending(&shared, peer);
                             if let Some(tx) = peers.get(&peer) {
                                 if tx.try_send(PeerCmd::Send(bytes)).is_err() {
+                                    decrement_pending(&shared, peer);
                                     let _ = shared.push_event(LanHostEvent::Failed(TransportError::QueueFull));
                                 }
                             } else {
+                                decrement_pending(&shared, peer);
                                 let _ = shared.push_event(LanHostEvent::Failed(TransportError::Closed));
                             }
                         }
@@ -680,6 +771,7 @@ mod io {
                         }
                         Some(HostCmd::Close) | None => break,
                     }
+                    shared.send_ready.notify_waiters();
                 }
                 note = note_rx.recv() => {
                     match note {
@@ -697,6 +789,7 @@ mod io {
                             if peers.remove(&peer).is_some() {
                                 live.fetch_sub(1, Ordering::SeqCst);
                                 shared.pending_sends.lock().unwrap().remove(&peer);
+                                shared.send_ready.notify_waiters();
                                 push_or_fail(&shared, LanHostEvent::PeerClosed { peer });
                             }
                         }
@@ -723,9 +816,19 @@ mod io {
                     let acceptor = acceptor.clone();
                     let invite = invite.clone();
                     let notes = note_tx.clone();
+                    let peer_shared = Arc::clone(&shared);
                     tokio::spawn(async move {
-                        handshake_and_serve(peer, tcp, remote, acceptor, invite, frame_cap, notes)
-                            .await;
+                        handshake_and_serve(
+                            peer,
+                            tcp,
+                            remote,
+                            acceptor,
+                            invite,
+                            frame_cap,
+                            notes,
+                            peer_shared,
+                        )
+                        .await;
                     });
                 }
             }
@@ -738,11 +841,28 @@ mod io {
         shared.mark_closed();
     }
 
-    fn decrement_pending(shared: &Shared, peer: LanHostPeerId) {
+    fn command_recv_enabled(shared: &Shared) -> bool {
+        #[cfg(test)]
+        {
+            !*shared.cmd_hold.borrow()
+        }
+        #[cfg(not(test))]
+        {
+            let _ = shared;
+            true
+        }
+    }
+
+    fn release_pending_slot(shared: &Shared, peer: LanHostPeerId) {
         let mut pending = shared.pending_sends.lock().unwrap();
         if let Some(slot) = pending.get_mut(&peer) {
             *slot = slot.saturating_sub(1);
         }
+    }
+
+    fn decrement_pending(shared: &Shared, peer: LanHostPeerId) {
+        release_pending_slot(shared, peer);
+        shared.send_ready.notify_waiters();
     }
 
     fn push_or_fail(shared: &Shared, event: LanHostEvent) {
@@ -759,6 +879,7 @@ mod io {
         invite: LanInviteEndpoint,
         frame_cap: FrameCap,
         notes: mpsc::Sender<WorkerNote>,
+        shared: Arc<Shared>,
     ) {
         let _ = tcp.set_nodelay(true);
         let admitted = tokio::time::timeout(
@@ -770,7 +891,8 @@ mod io {
             let _ = notes.send(WorkerNote::HandshakeDropped).await;
             return;
         };
-        let (cmd_tx, cmd_rx) = mpsc::channel(PENDING_QUEUE);
+        // Extra slot admits Close while the per-peer send cap is full.
+        let (cmd_tx, cmd_rx) = mpsc::channel(PENDING_QUEUE + 1);
         if notes
             .send(WorkerNote::Connected {
                 peer,
@@ -783,7 +905,7 @@ mod io {
         {
             return;
         }
-        serve_peer(peer, ws, frame_cap, cmd_rx, notes).await;
+        serve_peer(peer, ws, frame_cap, cmd_rx, notes, shared).await;
     }
 
     async fn admit_tls_websocket(
@@ -864,19 +986,21 @@ mod io {
         frame_cap: FrameCap,
         mut cmds: mpsc::Receiver<PeerCmd>,
         notes: mpsc::Sender<WorkerNote>,
+        shared: Arc<Shared>,
     ) {
         loop {
             tokio::select! {
                 cmd = cmds.recv() => {
                     match cmd {
                         Some(PeerCmd::Send(bytes)) => {
-                            if validate_host_frame(frame_cap, &bytes).is_err()
-                                || tokio::time::timeout(LAN_HOST_WRITE_TIMEOUT, ws.send(Message::Binary(bytes.into())))
+                            let wrote = validate_host_frame(frame_cap, &bytes).is_ok()
+                                && tokio::time::timeout(LAN_HOST_WRITE_TIMEOUT, ws.send(Message::Binary(bytes.into())))
                                     .await
                                     .ok()
                                     .and_then(Result::ok)
-                                    .is_none()
-                            {
+                                    .is_some();
+                            decrement_pending(&shared, peer);
+                            if !wrote {
                                 break;
                             }
                         }
@@ -905,6 +1029,11 @@ mod io {
                         Some(Ok(_)) => break,
                     }
                 }
+            }
+        }
+        while let Ok(cmd) = cmds.try_recv() {
+            if matches!(cmd, PeerCmd::Send(_)) {
+                decrement_pending(&shared, peer);
             }
         }
         let _ = notes.send(WorkerNote::PeerClosed { peer }).await;
@@ -1041,7 +1170,7 @@ mod tests {
         use crate::room_transport::tls::lan_leaf_pin_tls13_client_config;
         use crate::room_transport::{
             encode_sha256_der_pin, sha256_digest, validate_pinned_roots, TransportError,
-            TransportEvent, ARENA_PROTOBUF,
+            TransportEvent, ARENA_PROTOBUF, MAX_SEATS, PENDING_QUEUE,
         };
         use futures_util::SinkExt;
         use rustls::pki_types::ServerName;
@@ -1335,6 +1464,92 @@ mod tests {
             assert_eq!(first, Some(LanHostEvent::Closed));
             assert_eq!(second, None);
             assert_eq!(host.wait_event(), None);
+        }
+
+        fn wait_connected_n(host: &LanHost, count: usize) -> Vec<LanHostPeerId> {
+            let mut peers = Vec::with_capacity(count);
+            while peers.len() < count {
+                match host.recv_timeout(Duration::from_secs(2)) {
+                    Some(LanHostEvent::Connected { peer, protocol, .. }) => {
+                        assert_eq!(protocol, ARENA_PROTOBUF);
+                        peers.push(peer);
+                    }
+                    Some(LanHostEvent::Failed(err)) => panic!("{err}"),
+                    Some(_) => {}
+                    None => panic!("host did not admit {count} peers"),
+                }
+            }
+            peers
+        }
+
+        #[test]
+        fn host_send_burst_holds_per_peer_allowance_across_all_seats() {
+            assert_eq!(LAN_HOST_CMD_QUEUE, PENDING_QUEUE * MAX_SEATS as usize);
+            let pki = mint_pki();
+            let host = bind_host(&pki);
+            let guests = usize::from(MAX_SEATS) - 1;
+            let mut clients = Vec::with_capacity(guests);
+            for _ in 0..guests {
+                let mut client = LanTransport::connect(LanConfig::peer_room(
+                    host.invite_url(),
+                    pki.leaf_pin.clone(),
+                ))
+                .unwrap();
+                match client.recv_timeout(Duration::from_secs(2)) {
+                    Some(TransportEvent::Open { protocol }) => {
+                        assert_eq!(protocol, ARENA_PROTOBUF)
+                    }
+                    other => panic!("expected open, got {other:?}"),
+                }
+                clients.push(client);
+            }
+            let peers = wait_connected_n(&host, guests);
+            let (held_tx, held_rx) = mpsc::channel();
+            host.hold_commands(true, Some(held_tx));
+            held_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("host worker did not hold commands");
+            for (index, peer) in peers.iter().copied().enumerate() {
+                for frame in 0..PENDING_QUEUE {
+                    host.send(peer, vec![index as u8, frame as u8, 7])
+                        .unwrap_or_else(|err| {
+                            panic!("aggregate burst failed for peer {index} frame {frame}: {err}")
+                        });
+                }
+                assert_eq!(
+                    host.send(peer, vec![index as u8, 0xff, 7]),
+                    Err(TransportError::QueueFull)
+                );
+            }
+            let readers = clients
+                .into_iter()
+                .enumerate()
+                .map(|(index, mut client)| {
+                    thread::spawn(move || {
+                        let mut seen = 0usize;
+                        while seen < PENDING_QUEUE {
+                            match client.recv_timeout(Duration::from_secs(2)) {
+                                Some(TransportEvent::Binary(bytes)) => {
+                                    assert_eq!(bytes, vec![index as u8, seen as u8, 7]);
+                                    seen += 1;
+                                }
+                                Some(
+                                    TransportEvent::Open { .. }
+                                    | TransportEvent::PeerReady { .. },
+                                ) => {}
+                                other => panic!(
+                                    "peer {index} missing burst frame {seen}: {other:?}"
+                                ),
+                            }
+                        }
+                        client.close();
+                    })
+                })
+                .collect::<Vec<_>>();
+            host.hold_commands(false, None);
+            for reader in readers {
+                reader.join().expect("burst reader");
+            }
         }
 
         #[test]
