@@ -1,4 +1,4 @@
-//! Native LAN → WAN ICE → permitted rendezvous relay admission.
+//! Native LAN → DNS-SD → WAN ICE → permitted rendezvous relay admission.
 //!
 //! The broker's slots address signaling sockets. Only the creator's roster
 //! assigns simulation seats. Every WAN edge remains idle until all seats have
@@ -17,10 +17,17 @@ use crate::{
     room_transport::{Encoding, IceConfig, RoomConfig, RoomMode},
     rooms::{LanConfig, LanHostEvent, LanHostPeerId},
 };
-use std::{collections::BTreeMap, future::pending, num::NonZeroU16, time::Duration};
+use std::{
+    collections::BTreeMap,
+    future::pending,
+    net::{SocketAddr, SocketAddrV4},
+    num::NonZeroU16,
+    time::Duration,
+};
 use tokio::sync::{mpsc as asynchronous, watch};
 
 const LAN_ATTEMPT: Duration = Duration::from_secs(2);
+const DISCOVERY_BUDGET: Duration = Duration::from_millis(450);
 const ICE_ATTEMPT: Duration = Duration::from_millis(crate::room_mesh::DIRECT_FALLBACK_MS);
 pub(super) const ADMISSION_TIMEOUT: Duration = Duration::from_secs(42);
 const PREFIX: &str = "cascade:";
@@ -66,8 +73,9 @@ impl CascadeRoom {
         Self::new(invitation, policy, Role::Creator(listeners), wan)
     }
 
-    /// Try advertised LAN interfaces in order, followed by DNS-SD or mDNS
-    /// results from the platform. The same invitation pin authenticates each.
+    /// Try advertised LAN interfaces in order, then caller-supplied DNS-SD or
+    /// mDNS results, then one bounded runtime DNS-SD browse. The same
+    /// invitation pin authenticates each.
     pub fn join(
         invitation: RoomInvitation,
         policy: RoomPolicy,
@@ -409,27 +417,30 @@ async fn run(
         }
         Role::Guest(lan) => {
             let mut failure = RoomError::NotReady;
+            let attempted: Vec<String> = lan.iter().map(|config| config.url.clone()).collect();
+            let template = lan.first().cloned();
+            let mut tries = 0usize;
             for config in lan {
+                tries += 1;
                 match try_lan(config, &room.invitation, consent).await {
-                    Ok(mut link) => {
-                        publish(output, RoomEvent::Admitted { seat: 0 })?;
-                        publish(output, RoomEvent::Route { direct: true })?;
-                        loop {
-                            tokio::select! {
-                                command = commands.recv() => match command {
-                                    Some(frame) => link.session.send_reliable(frame.bytes)?,
-                                    None => return Ok(()),
-                                },
-                                event = link.events.recv() => match event {
-                                    Some(RoomEvent::Failed(error)) => return Err(error),
-                                    Some(RoomEvent::Closed) | None => return Err(RoomError::Closed),
-                                    Some(event @ RoomEvent::Frame { .. }) => publish(output, event)?,
-                                    Some(_) => {},
-                                }
-                            }
-                        }
-                    }
+                    Ok(link) => return play_lan(link, commands, output).await,
                     Err(error) => failure = error,
+                }
+            }
+            if let Some(configs) = discover_guest_lan(
+                &room.invitation,
+                consent.policy,
+                template.as_ref(),
+                &attempted,
+                tries,
+            )
+            .await
+            {
+                for config in configs {
+                    match try_lan(config, &room.invitation, consent).await {
+                        Ok(link) => return play_lan(link, commands, output).await,
+                        Err(error) => failure = error,
+                    }
                 }
             }
             let wan = room.wan.ok_or(failure)?;
@@ -441,6 +452,160 @@ async fn run(
 struct LanClient {
     session: RoomSession,
     events: asynchronous::Receiver<RoomEvent>,
+}
+
+async fn play_lan(
+    mut link: LanClient,
+    mut commands: asynchronous::Receiver<SendFrame>,
+    output: &SyncSender<Message>,
+) -> Result<(), RoomError> {
+    publish(output, RoomEvent::Admitted { seat: 0 })?;
+    publish(output, RoomEvent::Route { direct: true })?;
+    loop {
+        tokio::select! {
+            command = commands.recv() => match command {
+                Some(frame) => link.session.send_reliable(frame.bytes)?,
+                None => return Ok(()),
+            },
+            event = link.events.recv() => match event {
+                Some(RoomEvent::Failed(error)) => return Err(error),
+                Some(RoomEvent::Closed) | None => return Err(RoomError::Closed),
+                Some(event @ RoomEvent::Frame { .. }) => publish(output, event)?,
+                Some(_) => {},
+            }
+        }
+    }
+}
+
+fn invitation_pin(invitation: &RoomInvitation) -> Option<Vec<u8>> {
+    let fingerprint = invitation.tls_fingerprint.as_deref()?;
+    (0..fingerprint.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(&fingerprint[index..index + 2], 16).ok())
+        .collect()
+}
+
+fn discovery_ready(
+    invitation: &RoomInvitation,
+    policy: RoomPolicy,
+    template: Option<&LanConfig>,
+) -> bool {
+    policy.allows_direct()
+        && invitation.tls_fingerprint.is_some()
+        && invitation_pin(invitation).is_some()
+        && template
+            .map(|config| config.url.as_str())
+            .or_else(|| invitation.lan_endpoints.first().map(String::as_str))
+            .is_some_and(|url| crate::room_invitation::validate_lan_endpoint(url).is_ok())
+}
+
+fn rewrite_discovered_endpoint(template: &str, addr: SocketAddrV4) -> Option<String> {
+    if !addr.ip().is_private() || addr.port() == 0 {
+        return None;
+    }
+    let rest = template.strip_prefix("wss://")?;
+    let path = rest.find('/').map(|index| &rest[index..]).unwrap_or("");
+    let url = format!("wss://{}:{}{}", addr.ip(), addr.port(), path);
+    crate::room_invitation::validate_lan_endpoint(&url).ok()?;
+    Some(url)
+}
+
+fn discovered_lan_configs(
+    invitation: &RoomInvitation,
+    template: Option<&LanConfig>,
+    attempted: &[String],
+    found: &[SocketAddrV4],
+    already_tried: usize,
+) -> Vec<LanConfig> {
+    let Some(pin) = invitation_pin(invitation) else {
+        return Vec::new();
+    };
+    let template_url = template
+        .map(|config| config.url.as_str())
+        .or_else(|| invitation.lan_endpoints.first().map(String::as_str));
+    let Some(template_url) = template_url else {
+        return Vec::new();
+    };
+    if crate::room_invitation::validate_lan_endpoint(template_url).is_err() {
+        return Vec::new();
+    }
+    let origin = template.and_then(|config| config.loopback_origin_port);
+    let mut configs = Vec::new();
+    let mut seen = attempted.to_vec();
+    for addr in found {
+        if already_tried + configs.len() >= MAX_LAN_ENDPOINTS {
+            break;
+        }
+        let Some(url) = rewrite_discovered_endpoint(template_url, *addr) else {
+            continue;
+        };
+        if seen.contains(&url) {
+            continue;
+        }
+        seen.push(url.clone());
+        let mut config = LanConfig::peer_room(url, pin.clone());
+        config.auto_reconnect = false;
+        config.loopback_origin_port = origin;
+        if config.admit().is_ok() {
+            configs.push(config);
+        }
+    }
+    configs
+}
+
+fn host_discovery_addresses(lan: &[LanRoom]) -> Vec<SocketAddrV4> {
+    let mut addrs = Vec::new();
+    for listener in lan {
+        let SocketAddr::V4(addr) = listener.socket().local_addr() else {
+            continue;
+        };
+        if addr.ip().is_private()
+            && addr.port() != 0
+            && !addrs.contains(&addr)
+            && addrs.len() < multiplayer_discovery::MAX_ADDRESSES
+        {
+            addrs.push(addr);
+        }
+    }
+    addrs
+}
+
+fn advertise_host(
+    invitation: &RoomInvitation,
+    lan: &[LanRoom],
+) -> Option<multiplayer_discovery::Publication> {
+    let addrs = host_discovery_addresses(lan);
+    if addrs.is_empty() {
+        return None;
+    }
+    multiplayer_discovery::advertise(&invitation.room, &invitation.content_release, &addrs).ok()
+}
+
+async fn discover_guest_lan(
+    invitation: &RoomInvitation,
+    policy: RoomPolicy,
+    template: Option<&LanConfig>,
+    attempted: &[String],
+    already_tried: usize,
+) -> Option<Vec<LanConfig>> {
+    if !discovery_ready(invitation, policy, template) || already_tried >= MAX_LAN_ENDPOINTS {
+        return None;
+    }
+    let room = invitation.room.clone();
+    let release = invitation.content_release.clone();
+    let found = tokio::task::spawn_blocking(move || {
+        multiplayer_discovery::resolve(&room, &release, DISCOVERY_BUDGET)
+    })
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .unwrap_or_default();
+    let configs = discovered_lan_configs(invitation, template, attempted, &found, already_tried);
+    if configs.is_empty() {
+        None
+    } else {
+        Some(configs)
+    }
 }
 
 async fn try_lan(
@@ -633,6 +798,7 @@ async fn host(
     wan_used: &AtomicBool,
 ) -> Result<(), RoomError> {
     let mut admission = Roster::new(invitation.count);
+    let _discovery = advertise_host(&invitation, &lan);
     let (lan_tx, mut lan_rx) = asynchronous::channel(128);
     for (index, listener) in lan.iter().enumerate() {
         let socket = listener.socket();
@@ -1264,5 +1430,79 @@ mod tests {
             CascadeRoom::join(invite, RoomPolicy::ServerOnly, Vec::new(), None, None),
             Err(RoomError::InvalidConfig)
         ));
+    }
+
+    #[test]
+    fn discovery_rewrites_only_authority_and_keeps_path() {
+        let template = "wss://192.168.1.20:4433/lan";
+        let rewritten = rewrite_discovered_endpoint(
+            template,
+            SocketAddrV4::new(std::net::Ipv4Addr::new(10, 0, 0, 8), 9001),
+        )
+        .unwrap();
+        assert_eq!(rewritten, "wss://10.0.0.8:9001/lan");
+        assert!(rewrite_discovered_endpoint(
+            template,
+            SocketAddrV4::new(std::net::Ipv4Addr::new(127, 0, 0, 1), 9001),
+        )
+        .is_none());
+        assert!(rewrite_discovered_endpoint(
+            template,
+            SocketAddrV4::new(std::net::Ipv4Addr::new(8, 8, 8, 8), 9001),
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn discovery_requires_trusted_pin_and_skips_server_only() {
+        let invite = invitation(2)
+            .with_lan(vec!["wss://192.168.1.20:4433/lan".into()], Some("ab".repeat(32)))
+            .unwrap();
+        let template = LanConfig::peer_room("wss://192.168.1.20:4433/lan", vec![0xab; 32]);
+        assert!(discovery_ready(&invite, RoomPolicy::Auto, Some(&template)));
+        assert!(discovery_ready(
+            &invite,
+            RoomPolicy::DirectOnly,
+            Some(&template)
+        ));
+        assert!(!discovery_ready(
+            &invite,
+            RoomPolicy::ServerOnly,
+            Some(&template)
+        ));
+        let bare = invitation(2);
+        assert!(!discovery_ready(&bare, RoomPolicy::Auto, None));
+        assert_eq!(DISCOVERY_BUDGET, Duration::from_millis(450));
+    }
+
+    #[test]
+    fn discovered_endpoints_dedup_and_cap_attempts() {
+        let invite = invitation(2)
+            .with_lan(vec!["wss://192.168.1.20:4433/lan".into()], Some("ab".repeat(32)))
+            .unwrap();
+        let mut template = LanConfig::peer_room("wss://192.168.1.20:4433/lan", vec![0xab; 32]);
+        template.loopback_origin_port = NonZeroU16::new(4173);
+        let attempted = vec!["wss://192.168.1.20:4433/lan".into()];
+        let found = [
+            SocketAddrV4::new(std::net::Ipv4Addr::new(192, 168, 1, 20), 4433),
+            SocketAddrV4::new(std::net::Ipv4Addr::new(10, 1, 2, 3), 4433),
+            SocketAddrV4::new(std::net::Ipv4Addr::new(10, 1, 2, 3), 4433),
+            SocketAddrV4::new(std::net::Ipv4Addr::new(10, 1, 2, 4), 4433),
+            SocketAddrV4::new(std::net::Ipv4Addr::new(8, 8, 8, 8), 4433),
+        ];
+        let configs = discovered_lan_configs(&invite, Some(&template), &attempted, &found, 1);
+        assert_eq!(configs.len(), 2);
+        assert_eq!(configs[0].url, "wss://10.1.2.3:4433/lan");
+        assert_eq!(configs[1].url, "wss://10.1.2.4:4433/lan");
+        assert_eq!(configs[0].tls_roots, template.tls_roots);
+        assert_eq!(configs[0].loopback_origin_port, template.loopback_origin_port);
+        let capped = discovered_lan_configs(
+            &invite,
+            Some(&template),
+            &attempted,
+            &found,
+            MAX_LAN_ENDPOINTS,
+        );
+        assert!(capped.is_empty());
     }
 }
