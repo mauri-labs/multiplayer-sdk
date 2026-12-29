@@ -1529,6 +1529,22 @@ impl PeerLink {
         if bytes.len() > MAX_FRAME_BYTES {
             return false;
         }
+        #[cfg(feature = "native-rooms")]
+        if let Some(native) = &self.native {
+            return match native.send(bytes, latest, self.buffer_limit) {
+                Ok(()) => {
+                    if !latest {
+                        self.reliable_seq.next_out = self.reliable_seq.next_out.saturating_add(1);
+                    }
+                    true
+                }
+                Err(MeshError::Transport(TransportError::QueueFull)) => false,
+                Err(_) => {
+                    self.finish();
+                    false
+                }
+            };
+        }
         let buffered = if latest {
             self.latest_buffered
         } else {
@@ -1536,17 +1552,6 @@ impl PeerLink {
         };
         if buffered + bytes.len() > self.buffer_limit {
             return false;
-        }
-        #[cfg(feature = "native-rooms")]
-        {
-            let native_failed = match self.native.as_ref() {
-                Some(native) => native.send(bytes, latest).is_err(),
-                None => false,
-            };
-            if native_failed {
-                self.finish();
-                return false;
-            }
         }
         if latest {
             self.latest_buffered += bytes.len();
@@ -3422,8 +3427,8 @@ pub fn tally_votes(
 mod native_webrtc {
     use super::{
         acceptable_channel, has_turn, is_relay_candidate, ChannelReliability, EventWait,
-        IceCandidate, IceConfig, LinkSignal, MeshError, SessionDesc, CHANNEL_LATEST,
-        CHANNEL_RELIABLE, MAX_FRAME_BYTES,
+        IceCandidate, IceConfig, LinkSignal, MeshError, SessionDesc, TransportError,
+        CHANNEL_LATEST, CHANNEL_RELIABLE, MAX_FRAME_BYTES,
     };
     use bytes::Bytes;
     use std::collections::VecDeque;
@@ -3587,6 +3592,7 @@ mod native_webrtc {
         Send {
             bytes: Vec<u8>,
             latest: bool,
+            buffer_limit: usize,
             reply: Sender<Result<(), MeshError>>,
         },
         Close,
@@ -3731,12 +3737,18 @@ mod native_webrtc {
             self.wait_reply(&rx)?
         }
 
-        pub fn send(&self, bytes: &[u8], latest: bool) -> Result<(), MeshError> {
+        pub fn send(
+            &self,
+            bytes: &[u8],
+            latest: bool,
+            buffer_limit: usize,
+        ) -> Result<(), MeshError> {
             let (reply, rx) = mpsc::channel();
             self.cmd
                 .send(Cmd::Send {
                     bytes: bytes.to_vec(),
                     latest,
+                    buffer_limit,
                     reply,
                 })
                 .map_err(|_| MeshError::Closed)?;
@@ -3850,6 +3862,7 @@ mod native_webrtc {
                         Some(Cmd::Send {
                             bytes,
                             latest: is_latest,
+                            buffer_limit,
                             reply,
                         }) => {
                             let channel = if is_latest {
@@ -3857,7 +3870,7 @@ mod native_webrtc {
                             } else {
                                 reliable.lock().ok().and_then(|slot| slot.clone())
                             };
-                            let result = send_channel(channel.as_ref(), &bytes).await;
+                            let result = send_channel(channel.as_ref(), &bytes, buffer_limit).await;
                             finish_cmd(&events, reply, result);
                         }
                         Some(Cmd::Close) | None => {
@@ -4154,10 +4167,16 @@ mod native_webrtc {
     async fn send_channel(
         channel: Option<&Arc<RTCDataChannel>>,
         bytes: &[u8],
+        buffer_limit: usize,
     ) -> Result<(), MeshError> {
         let Some(channel) = channel else {
             return Err(MeshError::Closed);
         };
+        // RTC owns the send queue and releases it when SCTP acknowledges data.
+        // The scripted counters represent a different, caller-drained queue.
+        if channel.buffered_amount().await.saturating_add(bytes.len()) > buffer_limit {
+            return Err(MeshError::Transport(TransportError::QueueFull));
+        }
         channel
             .send(&Bytes::copy_from_slice(bytes))
             .await
@@ -4809,6 +4828,30 @@ mod tests {
         }
         assert!(saw_reliable, "reliable native frame missing");
         assert!(saw_latest, "latest native frame missing");
+        let mut payload = vec![0; 4096];
+        for n in 0..=DEFAULT_BUFFERED_BYTES / payload.len() {
+            payload[0] = n as u8;
+            assert!(
+                offerer.send(&payload, false),
+                "healthy channel rejected frame {n}"
+            );
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if answerer.drain_events().iter().any(|event| {
+                    matches!(event, MeshEvent::Frame { bytes, latest: false } if bytes == &payload)
+                }) {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "sustained native frame {n} missing"
+                );
+                answerer.wait_for_events(Some(deadline));
+            }
+        }
+        offerer.set_buffer_limit(1024);
+        assert!(!offerer.send(&payload, false));
+        assert!(offerer.opened());
         offerer.close();
         answerer.close();
     }

@@ -566,7 +566,7 @@ pub struct RoomSignal<C: Clock> {
     detached: bool,
     sealed: bool,
     live_seats: HashMap<u8, ()>,
-    socket_liveness: bool,
+    multiplexed: bool,
     registration: Option<crate::room_clock::TimerId>,
     fallback: Option<crate::room_clock::TimerId>,
 }
@@ -610,7 +610,7 @@ impl<C: Clock> RoomSignal<C> {
             detached: false,
             sealed: false,
             live_seats: HashMap::new(),
-            socket_liveness: false,
+            multiplexed: false,
             registration: None,
             fallback: None,
         })
@@ -626,6 +626,10 @@ impl<C: Clock> RoomSignal<C> {
 
     pub fn creator(&self) -> bool {
         self.creator
+    }
+
+    fn legacy_pair(&self) -> bool {
+        self.config.count == 2 && !self.multiplexed
     }
 
     pub fn count(&self) -> u8 {
@@ -884,7 +888,7 @@ impl<C: Clock> RoomSignal<C> {
     /// multiplexes, or as a relayed protobuf frame after admission.
     pub fn send_mesh_signal(&mut self, slot: u8, text: &str) -> Result<(), SignalError> {
         self.ensure_open()?;
-        if self.config.count == 2 {
+        if self.legacy_pair() {
             return Err(SignalError::NotReady);
         }
         let payload = encode_arena_signal(text)?;
@@ -909,7 +913,7 @@ impl<C: Clock> RoomSignal<C> {
         }
         self.sealed = true;
         self.send_frame(KIND_SEAL, 0, &[])?;
-        if self.config.count >= 3 {
+        if !self.legacy_pair() {
             self.clock.arm_mesh().map_err(|_| SignalError::Clock)?;
         }
         Ok(())
@@ -949,12 +953,12 @@ impl<C: Clock> RoomSignal<C> {
             }
             // Only the committed route carries gameplay heartbeats. The
             // negotiation deadline owns a two-seat attempt until then.
-            if self.config.count > 2 {
+            if !self.legacy_pair() {
                 self.attach_seat(slot)?;
                 self.events.push(SignalEvent::PeerReady { slot });
             }
             self.slot = Some(slot);
-            if self.config.count == 2 {
+            if self.legacy_pair() {
                 return self.begin_direct_attempt();
             }
             self.phase = SignalPhase::Relay;
@@ -970,7 +974,7 @@ impl<C: Clock> RoomSignal<C> {
         self.cancel_registration();
         self.slot = Some(slot);
         self.events.push(SignalEvent::Admitted { slot });
-        if self.config.count == 2 {
+        if self.legacy_pair() {
             return self.begin_direct_attempt();
         }
         self.phase = SignalPhase::Relay;
@@ -980,7 +984,7 @@ impl<C: Clock> RoomSignal<C> {
     }
 
     fn on_leave(&mut self, slot: u8) -> Result<(), SignalError> {
-        if !self.creator || self.config.count == 2 {
+        if !self.creator || self.legacy_pair() {
             return self.finish();
         }
         if slot == 0 || slot >= self.config.count {
@@ -992,7 +996,7 @@ impl<C: Clock> RoomSignal<C> {
     }
 
     fn on_signal_frame(&mut self, slot: u8, payload: Vec<u8>) -> Result<(), SignalError> {
-        if self.config.count == 2 {
+        if self.legacy_pair() {
             // Late ICE candidates can cross the relay commit.
             if self.phase == SignalPhase::Relay && self.slot == Some(slot) {
                 return Ok(());
@@ -1049,7 +1053,7 @@ impl<C: Clock> RoomSignal<C> {
         } else if self.slot != Some(slot) {
             return self.fail(SignalError::InvalidSlot);
         }
-        if self.config.count >= 3 {
+        if !self.legacy_pair() {
             if let Ok(text) = decode_arena_signal(&payload) {
                 if !self.creator {
                     self.note_mesh_signal(&text)?;
@@ -1136,7 +1140,7 @@ impl<C: Clock> RoomSignal<C> {
         if self.creator {
             let slot = self.slot.unwrap_or(1);
             self.events.push(SignalEvent::PeerReady { slot });
-            if self.config.count == 2 {
+            if self.legacy_pair() {
                 let text = match mode {
                     RouteKind::Direct => "direct",
                     RouteKind::Relay => "relay",
@@ -1160,7 +1164,7 @@ impl<C: Clock> RoomSignal<C> {
     }
 
     fn note_mesh_signal(&mut self, text: &str) -> Result<(), SignalError> {
-        if self.config.count < 3 {
+        if self.legacy_pair() {
             return Ok(());
         }
         if text == "relay" {
@@ -1204,9 +1208,9 @@ impl<C: Clock> RoomSignal<C> {
 
     fn attach_seat(&mut self, slot: u8) -> Result<(), SignalError> {
         self.live_seats.insert(slot, ());
-        if self.config.count == 2 {
+        if self.legacy_pair() {
             self.clock.attach_peer().map_err(|_| SignalError::Clock)?;
-        } else if !self.socket_liveness {
+        } else if !self.multiplexed {
             self.clock
                 .arm(
                     TimerKind::Custom(TIMER_SEAT_LIVE + u32::from(slot)),
@@ -1219,7 +1223,7 @@ impl<C: Clock> RoomSignal<C> {
 
     fn drop_seat(&mut self, slot: u8) {
         self.live_seats.remove(&slot);
-        if self.config.count == 2 {
+        if self.legacy_pair() {
             self.clock.detach_peer();
         } else {
             self.clock
@@ -1228,11 +1232,11 @@ impl<C: Clock> RoomSignal<C> {
     }
 
     fn note_activity(&mut self, source: u8) -> Result<(), SignalError> {
-        if self.config.count == 2 && self.clock.peer().is_alive() {
+        if self.legacy_pair() && self.clock.peer().is_alive() {
             self.clock
                 .note_peer_activity()
                 .map_err(|_| SignalError::Clock)?;
-        } else if self.config.count >= 3 && !self.socket_liveness {
+        } else if !self.multiplexed {
             let slot = if self.creator { source } else { 0 };
             if self.live_seats.contains_key(&slot) {
                 let kind = TimerKind::Custom(TIMER_SEAT_LIVE + u32::from(slot));
@@ -1297,7 +1301,7 @@ impl<C: Clock> RoomSignal<C> {
                 }
             }
             TimerKind::Liveness => {
-                if self.config.count == 2 {
+                if self.legacy_pair() {
                     self.events.push(SignalEvent::PeerClosed {
                         slot: self.slot.unwrap_or(1),
                     });
@@ -1310,7 +1314,7 @@ impl<C: Clock> RoomSignal<C> {
                 }
             }
             TimerKind::Mesh => {
-                if self.config.count >= 3 && self.phase == SignalPhase::Relay {
+                if !self.legacy_pair() && self.phase == SignalPhase::Relay {
                     self.events.push(SignalEvent::Route(RouteKind::Relay));
                 }
             }
@@ -1319,7 +1323,7 @@ impl<C: Clock> RoomSignal<C> {
                 if self.live_seats.contains_key(&slot) {
                     self.drop_seat(slot);
                     self.events.push(SignalEvent::PeerClosed { slot });
-                    if self.creator && self.config.count >= 3 && slot > 0 {
+                    if self.creator && !self.legacy_pair() && slot > 0 {
                         let _ = self.send_frame(KIND_LEAVE, slot, &[]);
                     } else if !self.creator {
                         return self.finish();
@@ -1394,25 +1398,28 @@ impl SignalSession {
     /// Dial the rendezvous URL, negotiate `arena.protobuf.v1`, and send the
     /// create or join introduction. The 12 s registration deadline is armed.
     pub async fn connect(config: RoomConfig, creator: bool) -> Result<Self, SignalError> {
-        Self::connect_with_socket_liveness(config, creator, false).await
+        Self::connect_with_mode(config, creator, false).await
     }
 
-    /// Group signaling for a transport cascade. Admission socket close/leave
+    /// Multiplexed signaling for a two- to eight-seat transport cascade. Admission socket close/leave
     /// events own the broker slots until ICE commits. A gameplay inactivity
     /// timer would expire while the rest of the room is still choosing a route.
     #[cfg(feature = "arena-protobuf")]
-    pub(crate) async fn connect_cascade(config: RoomConfig, creator: bool) -> Result<Self, SignalError> {
-        Self::connect_with_socket_liveness(config, creator, true).await
-    }
-
-    async fn connect_with_socket_liveness(
+    pub(crate) async fn connect_cascade(
         config: RoomConfig,
         creator: bool,
-        socket_liveness: bool,
+    ) -> Result<Self, SignalError> {
+        Self::connect_with_mode(config, creator, true).await
+    }
+
+    async fn connect_with_mode(
+        config: RoomConfig,
+        creator: bool,
+        multiplexed: bool,
     ) -> Result<Self, SignalError> {
         let now_ms = unix_now_ms();
         let mut signal = RoomSignal::system(config.clone(), creator, now_ms)?;
-        signal.socket_liveness = socket_liveness;
+        signal.multiplexed = multiplexed;
         signal.start()?;
         let mut session = Self {
             config,
@@ -1617,7 +1624,7 @@ impl SignalSession {
             // Browser guests send controls on change only. A constant input
             // is not evidence of disconnection. Live sockets and ICE deliver
             // explicit close/failure events, including transport timeouts.
-            if matches!(event, SignalEvent::Route(_)) && self.config.count == 2 {
+            if matches!(event, SignalEvent::Route(_)) && self.signal.legacy_pair() {
                 self.signal.clock.detach_peer();
             }
             self.events.try_push(event).map_err(SignalError::from)?;
@@ -2777,6 +2784,8 @@ pub(crate) mod tests {
     pub(crate) struct BrokerProbe {
         pub block_ice: bool,
         pub connects: std::sync::atomic::AtomicUsize,
+        pub configured_seats: std::sync::atomic::AtomicUsize,
+        pub hello: tokio::sync::Notify,
         pub matches: std::sync::atomic::AtomicUsize,
         pub registered: tokio::sync::Notify,
         pub signals: std::sync::atomic::AtomicUsize,
@@ -3110,6 +3119,7 @@ pub(crate) mod tests {
                         sealed: false,
                     },
                 );
+                guard.probe.configured_seats.store(usize::from(auth.count), std::sync::atomic::Ordering::Relaxed);
                 guard.probe.registered.notify_one();
                 drop(guard);
                 broker_send(state, id, encode_frame(KIND_ACCEPT, 0, &[]).unwrap()).await;
@@ -3162,10 +3172,14 @@ pub(crate) mod tests {
             KIND_MATCH | KIND_SIGNAL => {
                 if kind == KIND_MATCH {
                     guard.probe.matches.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                } else if decode_arena_signal(payload).is_ok_and(|signal| signal.starts_with("rtc:")) {
-                    guard.probe.signals.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if guard.probe.block_ice {
-                        return Ok(());
+                } else if let Ok(text) = decode_arena_signal(payload) {
+                    if text.starts_with("cascade:hello:") {
+                        guard.probe.hello.notify_one();
+                    } else if text.starts_with("rtc:") {
+                        guard.probe.signals.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if guard.probe.block_ice {
+                            return Ok(());
+                        }
                     }
                 }
                 if payload.len() > PEER_ROOM_MAX_PAYLOAD {

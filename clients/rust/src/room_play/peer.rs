@@ -1,11 +1,18 @@
 use super::*;
 use crate::{
-    room_play::quality::ConfirmationQuality,
+    room_play::{
+        cascade::{PlayMesh, MESH_PREFIX},
+        quality::ConfirmationQuality,
+    },
     room_sequencer::{valid_count, Checkpoint},
+    room_signal::{decode_arena_signal, encode_arena_signal},
     rooms::{grid_schema, make_report, LanConfig, RoomCommand, RoomConfig},
     wire::Codec,
 };
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    time::Duration,
+};
 
 const ELECTION_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -112,7 +119,11 @@ impl Driver {
             creator,
         } = identity;
         let full = u8::MAX >> (8 - count);
-        let cascade = matches!(transport, PlayTransport::Cascade(_));
+        let cascade_link = match &transport {
+            PlayTransport::Cascade(link) => Some(link),
+            _ => None,
+        };
+        let cascade = cascade_link.is_some();
         let client = || match &transport {
             PlayTransport::Session(session) => Ok(session),
             _ => Err(RoomError::NotReady),
@@ -120,6 +131,12 @@ impl Driver {
         let send_owner = |bytes| match &transport {
             PlayTransport::Cascade(link) => link.send(0, bytes),
             _ => client()?.send_reliable(bytes),
+        };
+        let send_bootstrap = |dest, text: String| {
+            cascade_link.ok_or(RoomError::NotReady)?.send(
+                dest,
+                encode_arena_signal(&text).map_err(|_| RoomError::Protocol)?,
+            )
         };
         let start = Instant::now();
         let mut codec = Codec::default();
@@ -144,6 +161,9 @@ impl Driver {
         let mut mesh_mask = 1u8;
         let mut mesh_host = false;
         let mut negotiating = false;
+        let mut overlay = None::<PlayMesh>;
+        let mut overlay_attempted = false;
+        let mut overlay_events = VecDeque::new();
         let mut fallback = false;
         let mut last = None;
         let mut last_sent = None;
@@ -160,29 +180,60 @@ impl Driver {
                 },
         );
         loop {
-            let wake = election.or_else(|| {
+            if let Some(mesh) = overlay.as_mut() {
+                match mesh.pump(send_bootstrap, &mut overlay_events) {
+                    Ok(true) => cascade_link.ok_or(RoomError::Protocol)?.close_admission(),
+                    Ok(false) => {}
+                    Err(error) if mesh.active() => return Err(error),
+                    Err(_) => {
+                        if creator {
+                            for seat in 1..count {
+                                send_bootstrap(seat, format!("{MESH_PREFIX}abort"))?;
+                            }
+                        } else {
+                            send_bootstrap(0, format!("{MESH_PREFIX}abort"))?;
+                        }
+                        overlay = None;
+                    }
+                }
+            }
+            let simulation_wake = election.or_else(|| {
                 seq.next_tick_deadline()
                     .map(|ns| start + Duration::from_nanos(ns as u64))
                     .or(deadline)
             });
-            let next = self.wait(wake);
+            let mesh_wake = overlay.as_ref().and_then(PlayMesh::deadline);
+            let wake = simulation_wake.into_iter().chain(mesh_wake).min();
+            let next = match overlay_events.pop_front() {
+                Some(event) => Ok(Message::network(event)),
+                None => self.wait(wake),
+            };
+            if matches!(next, Err(RecvTimeoutError::Timeout))
+                && mesh_wake.is_some_and(|at| Some(at) == wake && Some(at) != simulation_wake)
+            {
+                continue;
+            }
             let now = start.elapsed().as_nanos();
             let via_relay = creator && count > 2 && !direct;
-            let send = |dest: u8, bytes: Vec<u8>| -> Result<(), RoomError> {
-                match &transport {
-                    PlayTransport::Listener(listener) => return listener.send(dest, bytes),
-                    PlayTransport::Cascade(link) => return link.send(dest, bytes),
-                    _ => {}
-                }
-                if via_relay {
-                    client()?.command(RoomCommand::Relay {
-                        seat: dest,
-                        payload: bytes,
-                    })
-                } else {
-                    client()?.send_reliable(bytes)
-                }
-            };
+            let send =
+                |dest: u8, bytes: Vec<u8>, mesh: Option<&mut PlayMesh>| -> Result<(), RoomError> {
+                    if let Some(mesh) = mesh.filter(|mesh| mesh.active()) {
+                        return mesh.send(dest, &bytes);
+                    }
+                    match &transport {
+                        PlayTransport::Listener(listener) => return listener.send(dest, bytes),
+                        PlayTransport::Cascade(link) => return link.send(dest, bytes),
+                        _ => {}
+                    }
+                    if via_relay {
+                        client()?.command(RoomCommand::Relay {
+                            seat: dest,
+                            payload: bytes,
+                        })
+                    } else {
+                        client()?.send_reliable(bytes)
+                    }
+                };
             match next {
                 Err(RecvTimeoutError::Timeout) => {
                     if !started || election.is_some() {
@@ -190,12 +241,18 @@ impl Driver {
                     }
                     for step in seq.on_deadline(now).map_err(|_| RoomError::Protocol)? {
                         let bytes=codec.encode(&json!({"type":"state","seq":step.tick,"tick":step.tick,"view":{"axes":step.axes}})).map_err(|_|RoomError::Protocol)?;
-                        if lan || (count > 2 && !direct) {
+                        if overlay.as_ref().is_some_and(PlayMesh::active) {
+                            for seat in 0..count {
+                                if seat != local && roster & (1 << seat) != 0 {
+                                    send(seat, bytes.clone(), overlay.as_mut())?;
+                                }
+                            }
+                        } else if lan || (count > 2 && !direct) {
                             for seat in 1..count {
-                                send(seat, bytes.clone())?;
+                                send(seat, bytes.clone(), None)?;
                             }
                         } else {
-                            send(0, bytes)?;
+                            send(0, bytes, None)?;
                         }
                         emit(Event::Frame {
                             step,
@@ -204,7 +261,7 @@ impl Driver {
                     }
                 }
                 Err(_) | Ok(Message::Stop) => return Ok(()),
-                Ok(Message::Local(Action::Played(_))) => {}
+                Ok(Message::Local(Action::Played(_)) | Message::MeshWake) => {}
                 Ok(Message::Local(Action::Loaded)) => loaded = true,
                 Ok(Message::Local(Action::Input(axes))) => last = Some(axes),
                 Ok(Message::Network { event, received }) => match event {
@@ -267,6 +324,46 @@ impl Driver {
                         if election.is_some() || roster & (1 << seat) == 0 {
                             continue;
                         }
+                        if let Some(link) = cascade_link {
+                            if let Some(text) = decode_arena_signal(&bytes)
+                                .ok()
+                                .and_then(|text| text.strip_prefix(MESH_PREFIX).map(str::to_owned))
+                            {
+                                if !creator
+                                    && sent_ready
+                                    && local != owner
+                                    && seat == owner
+                                    && !overlay_attempted
+                                    && matches!(text.as_str(), "start:lan" | "start:wan")
+                                {
+                                    overlay_attempted = true;
+                                    match PlayMesh::start(
+                                        count,
+                                        local,
+                                        link.mesh_ice(text == "start:wan"),
+                                        self.tx.clone(),
+                                    ) {
+                                        Ok(mesh) => overlay = Some(mesh),
+                                        Err(_) => send_bootstrap(0, format!("{MESH_PREFIX}abort"))?,
+                                    }
+                                } else if let Some(mesh) = overlay.as_mut() {
+                                    if text == "abort" && !mesh.active() {
+                                        if creator {
+                                            for seat in 1..count {
+                                                send_bootstrap(
+                                                    seat,
+                                                    format!("{MESH_PREFIX}abort"),
+                                                )?;
+                                            }
+                                        }
+                                        overlay = None;
+                                    } else {
+                                        mesh.bootstrap(seat, &text, send_bootstrap)?;
+                                    }
+                                }
+                                continue;
+                            }
+                        }
                         let msg = codec.decode(&bytes).map_err(|_| RoomError::Protocol)?;
                         if msg.get("matchId").is_some_and(|v| v != &id) {
                             return Err(RoomError::Protocol);
@@ -281,8 +378,8 @@ impl Driver {
                                 return Err(RoomError::Protocol);
                             }
                             authenticated |= 1 << seat;
-                            send(seat, schema_bytes.clone())?;
-                            send(seat,codec.encode(&json!({"type":"signal","signal":"seat","seat":seat,"tick":count,"seq":1})).map_err(|_|RoomError::Protocol)?)?;
+                            send(seat, schema_bytes.clone(), None)?;
+                            send(seat,codec.encode(&json!({"type":"signal","signal":"seat","seat":seat,"tick":count,"seq":1})).map_err(|_|RoomError::Protocol)?, None)?;
                         } else if !creator && kind == "schema" && !admitted {
                             if msg["release"] != release
                                 || msg["matchId"] != id
@@ -298,6 +395,7 @@ impl Driver {
                                     codec
                                         .encode(&json!({"type":"signal","signal":"sample"}))
                                         .map_err(|_| RoomError::Protocol)?,
+                                    overlay.as_mut(),
                                 )?,
                                 Some("seat")
                                     if !creator
@@ -326,7 +424,9 @@ impl Driver {
                                 Some("ready" | "peer")
                                     if creator && authenticated & (1 << seat) != 0 =>
                                 {
-                                    if msg["signal"] == "peer" && msg["tick"] == 1 {
+                                    if msg["signal"] == "peer"
+                                        && msg["tick"] == if cascade { 2 } else { 1 }
+                                    {
                                         mesh_mask |= 1 << seat;
                                     }
                                     // Accept controls from a ready guest while the owner
@@ -383,10 +483,15 @@ impl Driver {
                             .collect();
                         let report = make_report(seq.tick(), &history, &BTreeMap::new(), count)
                             .map_err(|_| RoomError::Protocol)?;
-                        match client()?.command(RoomCommand::Vote {
-                            members: roster.into(),
-                            report,
-                        }) {
+                        let result = if let Some(mesh) = overlay.as_mut() {
+                            mesh.vote(roster.into(), &report, &mut overlay_events)
+                        } else {
+                            client()?.command(RoomCommand::Vote {
+                                members: roster.into(),
+                                report,
+                            })
+                        };
+                        match result {
                             // Another loss can update the transport's mask before its next
                             // ordered Dropped event reaches this driver.
                             Ok(()) | Err(RoomError::InvalidCommand) => {}
@@ -417,6 +522,8 @@ impl Driver {
                         input_seq = 0;
                         last = last.or(last_sent);
                     }
+                    RoomEvent::Failed(_) | RoomEvent::Closed | RoomEvent::PeerClosed { .. }
+                        if overlay.as_ref().is_some_and(PlayMesh::active) => {}
                     RoomEvent::Failed(error) => return Err(error),
                     RoomEvent::Closed | RoomEvent::PeerClosed { .. } => {
                         return Err(RoomError::Closed)
@@ -429,7 +536,7 @@ impl Driver {
             }
             if !creator && loaded && !sent_ready && ready != 0 {
                 send_owner(codec
-                    .encode(&json!({"type":"signal","signal":if count>2 && mesh_host && !lan {"peer"} else {"ready"},"tick":1}))
+                    .encode(&json!({"type":"signal","signal":if count>2 && mesh_host && (!lan || cascade) {"peer"} else {"ready"},"tick":if cascade {2} else {1}}))
                     .map_err(|_| RoomError::Protocol)?)?;
                 sent_ready = true;
                 for seat in 0..count {
@@ -439,6 +546,25 @@ impl Driver {
                 started = true;
             }
             if creator && !started && ready == full && route {
+                if let Some(link) = cascade_link {
+                    if direct && count > 2 && mesh_mask == full && !overlay_attempted {
+                        overlay_attempted = true;
+                        let wan = link.mesh_uses_wan();
+                        if let Ok(mesh) =
+                            PlayMesh::start(count, local, link.mesh_ice(wan), self.tx.clone())
+                        {
+                            let mode = if wan { "wan" } else { "lan" };
+                            for seat in 1..count {
+                                send_bootstrap(seat, format!("{MESH_PREFIX}start:{mode}"))?;
+                            }
+                            overlay = Some(mesh);
+                            continue;
+                        }
+                    }
+                    if overlay.as_ref().is_some_and(|mesh| !mesh.active()) {
+                        continue;
+                    }
+                }
                 if cascade || count > 2 && mesh_mask != full {
                     fallback = true;
                 }
@@ -456,7 +582,7 @@ impl Driver {
                             .encode(&json!({"type":"signal","matchId":id,"signal":"relay"}))
                             .map_err(|_| RoomError::Protocol)?;
                         for seat in 1..count {
-                            send(seat, relay.clone())?;
+                            send(seat, relay.clone(), None)?;
                         }
                     }
                     for seat in 0..count {
@@ -475,10 +601,12 @@ impl Driver {
                     if local == owner {
                         input(&mut seq, local, input_seq, &payload)?;
                     } else {
-                        send_owner(
+                        send(
+                            owner,
                             codec
                                 .encode(&json!({"type":"input","seq":input_seq,"payload":payload}))
                                 .map_err(|_| RoomError::Protocol)?,
+                            overlay.as_mut(),
                         )?;
                     }
                 }

@@ -62,6 +62,7 @@ pub enum Event {
 enum Message {
     Local(Action),
     Network { event: RoomEvent, received: Instant },
+    MeshWake,
     Stop,
 }
 

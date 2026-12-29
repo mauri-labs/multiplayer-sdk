@@ -79,6 +79,7 @@ impl Driver {
                     }
                 }
                 Err(_) | Ok(Message::Stop) => return Ok(()),
+                Ok(Message::MeshWake) => {}
                 Ok(Message::Local(Action::Loaded)) => send(
                     &mut codec,
                     &session,

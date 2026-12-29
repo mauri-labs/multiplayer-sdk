@@ -5,6 +5,9 @@
 //! opted in, including LAN seats. Relay permission is negotiated for the whole
 //! room before any simulation frames can traverse the broker.
 
+mod mesh;
+pub(super) use mesh::{PlayMesh, MESH_PREFIX};
+
 use super::*;
 use crate::{
     room_invitation::{validate_lan_endpoints, RoomInvitation, MAX_LAN_ENDPOINTS},
@@ -163,6 +166,13 @@ impl CascadeRoom {
     pub(super) fn launch(self, output: SyncSender<Message>) -> Result<CascadeLink, RoomError> {
         let (tx, rx) = asynchronous::channel(128);
         let (stop, mut stopped) = watch::channel(false);
+        let ice = self
+            .wan
+            .as_ref()
+            .map(|wan| wan.config.ice.clone())
+            .unwrap_or_default();
+        let wan_used = Arc::new(AtomicBool::new(false));
+        let worker_wan_used = wan_used.clone();
         std::thread::Builder::new()
             .name("room-play-cascade".into())
             .spawn(move || {
@@ -175,7 +185,7 @@ impl CascadeRoom {
                         tokio::select! {
                             biased;
                             _ = stopped.changed() => Ok(()),
-                            result = run(self, rx, &output) => result,
+                            result = run(self, rx, &output, &worker_wan_used) => result,
                         }
                     })
                 };
@@ -186,7 +196,12 @@ impl CascadeRoom {
                 let _ = output.send(Message::network(event));
             })
             .map_err(transport_error)?;
-        Ok(CascadeLink { commands: tx, stop })
+        Ok(CascadeLink {
+            commands: tx,
+            stop,
+            ice,
+            wan_used,
+        })
     }
 }
 
@@ -197,9 +212,33 @@ fn transport_error(error: impl std::fmt::Display) -> RoomError {
 pub(super) struct CascadeLink {
     commands: asynchronous::Sender<SendFrame>,
     stop: watch::Sender<bool>,
+    ice: IceConfig,
+    wan_used: Arc<AtomicBool>,
 }
 
 impl CascadeLink {
+    pub(super) fn mesh_uses_wan(&self) -> bool {
+        self.wan_used.load(Ordering::Acquire)
+    }
+
+    pub(super) fn mesh_ice(&self, allow_stun: bool) -> IceConfig {
+        if allow_stun {
+            self.ice.clone()
+        } else {
+            IceConfig::lan()
+        }
+    }
+
+    pub(super) fn close_admission(&self) {
+        self.stop.send_if_modified(|stopped| {
+            if *stopped {
+                return false;
+            }
+            *stopped = true;
+            true
+        });
+    }
+
     pub(super) fn send(&self, seat: u8, bytes: Vec<u8>) -> Result<(), RoomError> {
         self.commands
             .try_send(SendFrame { seat, bytes })
@@ -352,10 +391,22 @@ async fn run(
     room: CascadeRoom,
     mut commands: asynchronous::Receiver<SendFrame>,
     output: &SyncSender<Message>,
+    wan_used: &AtomicBool,
 ) -> Result<(), RoomError> {
     let consent = Consent::new(room.policy, room.wan.as_ref());
     match room.role {
-        Role::Creator(lan) => host(room.invitation, consent, lan, room.wan, commands, output).await,
+        Role::Creator(lan) => {
+            host(
+                room.invitation,
+                consent,
+                lan,
+                room.wan,
+                commands,
+                output,
+                wan_used,
+            )
+            .await
+        }
         Role::Guest(lan) => {
             let mut failure = RoomError::NotReady;
             for config in lan {
@@ -398,7 +449,7 @@ async fn try_lan(
     consent: Consent,
 ) -> Result<LanClient, RoomError> {
     let session = RoomSession::connect_lan_with_policy(config, consent.policy, false)?;
-    let mut subscription = session.subscribe();
+    let subscription = session.subscribe();
     let (tx, mut events) = asynchronous::channel(32);
     std::thread::Builder::new()
         .name("room-play-cascade-lan".into())
@@ -540,12 +591,9 @@ async fn signal(
 }
 
 async fn offer(config: Option<RoomConfig>, creator: bool) -> Result<SignalSession, RoomError> {
-    let Some(mut config) = config else {
+    let Some(config) = config else {
         return pending().await;
     };
-    // The multiplexed broker mode exposes signaling frames without
-    // automatically starting the legacy two-player ICE exchange.
-    config.count = config.count.max(3);
     SignalSession::connect_cascade(config, creator)
         .await
         .map_err(transport_error)
@@ -582,6 +630,7 @@ async fn host(
     wan: Option<CascadeWan>,
     mut commands: asynchronous::Receiver<SendFrame>,
     output: &SyncSender<Message>,
+    wan_used: &AtomicBool,
 ) -> Result<(), RoomError> {
     let mut admission = Roster::new(invitation.count);
     let (lan_tx, mut lan_rx) = asynchronous::channel(128);
@@ -603,7 +652,6 @@ async fn host(
     drop(lan_tx);
     if !lan.is_empty() {
         publish(output, RoomEvent::Admitted { seat: 0 })?;
-        publish(output, RoomEvent::Route { direct: true })?;
     }
     let ice = wan
         .as_ref()
@@ -618,7 +666,7 @@ async fn host(
     let mut negotiating = false;
     let mut relay = false;
     let mut ice_deadline = None;
-    let mut route_direct = true;
+    let mut committed_route = None;
     let mut authenticated = 0u8;
     loop {
         tokio::select! {
@@ -668,7 +716,6 @@ async fn host(
             event = next_signal(&mut signaling) => match event {
                 Ok(SignalEvent::Admitted { slot: 0 }) if lan.is_empty() => {
                     publish(output, RoomEvent::Admitted { seat: 0 })?;
-                    publish(output, RoomEvent::Route { direct: true })?;
                 }
                 Ok(SignalEvent::MeshSignal { slot, text }) => {
                     if let Some(code) = text.strip_prefix("cascade:hello:") {
@@ -743,6 +790,7 @@ async fn host(
         }
         if !negotiating && admission.full() {
             negotiating = true;
+            wan_used.store(!edges.is_empty(), Ordering::Release);
             if edges.is_empty() {
                 dialed = true;
             }
@@ -803,13 +851,15 @@ async fn host(
             .all(|edge| edge.route != WanRoute::Connecting)
         {
             ice_deadline = None;
-            if edges.values().all(|edge| edge.route == WanRoute::Direct) {
+            let direct = edges.values().all(|edge| edge.route == WanRoute::Direct);
+            if direct {
                 if let Some(mut broker) = signaling.take() {
                     broker.close().await.map_err(transport_error)?;
                 }
-            } else if route_direct {
-                route_direct = false;
-                publish(output, RoomEvent::Route { direct: false })?;
+            }
+            if committed_route != Some(direct) {
+                committed_route = Some(direct);
+                publish(output, RoomEvent::Route { direct })?;
             }
         }
     }
@@ -976,6 +1026,17 @@ mod tests {
                 }
             }
         }
+
+        async fn step_in_generation(&mut self, generation: u64, tick: u64) -> StateStep {
+            loop {
+                if let Event::Frame { step, .. } = self.next().await.unwrap() {
+                    if step.generation == generation && step.tick == tick {
+                        return step;
+                    }
+                    assert!(step.generation <= generation && step.tick <= tick);
+                }
+            }
+        }
     }
 
     impl Drop for Player {
@@ -1062,7 +1123,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mixed_lan_and_wan_share_one_roster_and_one_confirmed_stream() {
+    async fn mixed_lan_and_wan_share_one_roster_and_survive_creator_loss() {
         let probe = Arc::new(BrokerProbe::default());
         let broker = TestBroker::with_probe(None, probe.clone()).await;
         let (socket, pin) = cascade_lan_host();
@@ -1082,15 +1143,19 @@ mod tests {
             )
             .unwrap(),
         );
-        let mut local = Player::launch(
-            CascadeRoom::join(invite, RoomPolicy::DirectOnly, Vec::new(), None, None).unwrap(),
-        );
         tokio::time::timeout(Duration::from_secs(5), probe.registered.notified())
             .await
             .unwrap();
         let wan = wan(&broker, &remote, IceConfig::lan());
         let mut remote = Player::launch(
             CascadeRoom::join(remote, RoomPolicy::Auto, Vec::new(), Some(wan), None).unwrap(),
+        );
+        tokio::time::timeout(Duration::from_secs(5), probe.hello.notified())
+            .await
+            .unwrap();
+        assert_eq!(probe.signals.load(Ordering::Relaxed), 0);
+        let mut local = Player::launch(
+            CascadeRoom::join(invite, RoomPolicy::DirectOnly, Vec::new(), None, None).unwrap(),
         );
         let (host_seat, host_direct, step) = host.step(6).await;
         let (local_seat, local_direct, local_step) = local.step(6).await;
@@ -1101,7 +1166,43 @@ mod tests {
         assert!(host_direct && local_direct && remote_direct);
         assert_eq!(local_step, step);
         assert_eq!(remote_step, step);
+        drop(host);
+        let (local_migrated, remote_migrated) = tokio::join!(
+            local.step_in_generation(2, 60),
+            remote.step_in_generation(2, 60),
+        );
+        assert_eq!(local_migrated, remote_migrated);
         assert!(probe.signals.load(Ordering::Relaxed) > 0);
+        assert_eq!(probe.matches.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn wan_pair_negotiates_direct_with_two_broker_slots() {
+        let probe = Arc::new(BrokerProbe::default());
+        let broker = TestBroker::with_probe(None, probe.clone()).await;
+        let invite = invitation(2);
+        let mut host = Player::launch(
+            CascadeRoom::create(
+                invite.clone(),
+                RoomPolicy::DirectOnly,
+                Vec::new(),
+                Some(wan(&broker, &invite, IceConfig::lan())),
+            )
+            .unwrap(),
+        );
+        tokio::time::timeout(Duration::from_secs(5), probe.registered.notified())
+            .await
+            .unwrap();
+        let wan = wan(&broker, &invite, IceConfig::lan());
+        let mut guest = Player::launch(
+            CascadeRoom::join(invite, RoomPolicy::DirectOnly, Vec::new(), Some(wan), None).unwrap(),
+        );
+        let (host_seat, host_direct, host_step) = host.step(6).await;
+        let (guest_seat, guest_direct, guest_step) = guest.step(6).await;
+        assert_eq!((host_seat, guest_seat), (0, 1));
+        assert!(host_direct && guest_direct);
+        assert_eq!(host_step, guest_step);
+        assert_eq!(probe.configured_seats.load(Ordering::Relaxed), 2);
         assert_eq!(probe.matches.load(Ordering::Relaxed), 0);
     }
 
