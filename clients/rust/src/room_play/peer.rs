@@ -1,0 +1,505 @@
+use super::*;
+use crate::{
+    room_play::quality::ConfirmationQuality,
+    room_sequencer::{valid_count, Checkpoint},
+    rooms::{grid_schema, make_report, LanConfig, RoomCommand, RoomConfig},
+    wire::Codec,
+};
+use std::{collections::BTreeMap, time::Duration};
+
+const ELECTION_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Transport used to bootstrap a peer room.
+pub enum PeerPath {
+    Internet,
+    Listen(LanRoom),
+    Connect(LanConfig),
+}
+
+/// Standalone Protobuf room configuration. Admission identity and release
+/// come from the caller; this config is consumed by the room driver.
+pub struct PeerRoom {
+    pub config: RoomConfig,
+    pub creator: bool,
+    pub path: PeerPath,
+}
+
+impl Driver {
+    /// Run a standalone peer room through admission, ready, routing and owner
+    /// changes. The supplied callback applies notifications in order.
+    pub fn run_peer(
+        self,
+        room: PeerRoom,
+        mut emit: impl FnMut(Event) -> Result<(), RoomError>,
+    ) -> Result<(), RoomError> {
+        let PeerRoom {
+            config: cfg,
+            creator,
+            path,
+        } = room;
+        let count = cfg.count;
+        if !valid_count(count)
+            || matches!(&path, PeerPath::Listen(_)) && !creator
+            || matches!(&path, PeerPath::Connect(_)) && creator
+        {
+            return Err(RoomError::InvalidConfig);
+        }
+        let full = u8::MAX >> (8 - count);
+        let id = cfg.room.clone();
+        let ticket = cfg.ticket.clone();
+        let release = cfg.release.clone();
+        let lan = !matches!(path, PeerPath::Internet);
+        let session = match &path {
+            PeerPath::Listen(listener) => {
+                let tx = self.tx.clone();
+                listener.start(count, ticket.clone(), move |event| {
+                    tx.send(Message::network(event)).is_ok()
+                })?;
+                None
+            }
+            _ => {
+                let session = match &path {
+                    PeerPath::Connect(c) => RoomSession::connect_lan(c.clone()),
+                    _ if creator => RoomSession::create_internet(cfg),
+                    _ => RoomSession::join_internet(cfg),
+                }?;
+                self.forward(&session)?;
+                Some(session)
+            }
+        };
+        let client = || session.as_ref().ok_or(RoomError::NotReady);
+        let start = Instant::now();
+        let mut codec = Codec::default();
+        let schema =
+            json!({"type":"schema","matchId":id,"wireSchema":grid_schema(),"release":release});
+        let schema_bytes = codec.encode(&schema).map_err(|_| RoomError::Protocol)?;
+        let mut local = 0;
+        let mut owner = 0;
+        let mut roster = full;
+        let mut ready = 0u8;
+        let mut authenticated = 1u8;
+        let mut loaded = false;
+        let mut admitted = false;
+        let mut sent_ready = false;
+        let mut route = false;
+        let mut direct = false;
+        let mut started = false;
+        let mut handshake = false;
+        // Seat.seq and peer.tick advertise the SDK mesh revision. The browser's
+        // star protocol uses different signalling. Mixed rooms share the ordered
+        // Protobuf channel until every peer supports the same mesh.
+        let mut mesh_mask = 1u8;
+        let mut mesh_host = false;
+        let mut negotiating = false;
+        let mut fallback = false;
+        let mut last = None;
+        let mut last_sent = None;
+        let mut election = None;
+        let mut input_seq = 0;
+        let mut quality = ConfirmationQuality::default();
+        let mut seq = MatchSequencer::new(count, 1).map_err(|_| RoomError::Protocol)?;
+        let mut deadline = Some(start + Duration::from_secs(18));
+        loop {
+            let wake = election.or_else(|| {
+                seq.next_tick_deadline()
+                    .map(|ns| start + Duration::from_nanos(ns as u64))
+                    .or(deadline)
+            });
+            let next = self.wait(wake);
+            let now = start.elapsed().as_nanos();
+            let via_relay = creator && count > 2 && !direct;
+            let send = |dest: u8, bytes: Vec<u8>| -> Result<(), RoomError> {
+                if let PeerPath::Listen(listener) = &path {
+                    return listener.send(dest, bytes);
+                }
+                if via_relay {
+                    client()?.command(RoomCommand::Relay {
+                        seat: dest,
+                        payload: bytes,
+                    })
+                } else {
+                    client()?.send_reliable(bytes)
+                }
+            };
+            match next {
+                Err(RecvTimeoutError::Timeout) => {
+                    if !started || election.is_some() {
+                        return Err(RoomError::NotReady);
+                    }
+                    for step in seq.on_deadline(now).map_err(|_| RoomError::Protocol)? {
+                        let bytes=codec.encode(&json!({"type":"state","seq":step.tick,"tick":step.tick,"view":{"axes":step.axes}})).map_err(|_|RoomError::Protocol)?;
+                        if lan || (count > 2 && !direct) {
+                            for seat in 1..count {
+                                send(seat, bytes.clone())?;
+                            }
+                        } else {
+                            send(0, bytes)?;
+                        }
+                        emit(Event::Frame {
+                            step,
+                            horizon: quality.horizon(),
+                        })?;
+                    }
+                }
+                Err(_) | Ok(Message::Stop) => return Ok(()),
+                Ok(Message::Local(Action::Played(_))) => {}
+                Ok(Message::Local(Action::Loaded)) => loaded = true,
+                Ok(Message::Local(Action::Input(axes))) => last = Some(axes),
+                Ok(Message::Network { event, received }) => match event {
+                    RoomEvent::Admitted { seat } => {
+                        if lan && !creator {
+                            // LAN admission authenticates the socket. The host assigns
+                            // a player seat only after the invitation is verified.
+                            client()?
+                                .send_reliable(
+                                    codec
+                                        .encode(
+                                            &json!({"type":"auth","protocol":1,"ticket":ticket}),
+                                        )
+                                        .map_err(|_| RoomError::Protocol)?,
+                                )
+                                .map_err(|_| RoomError::Protocol)?;
+                            handshake = true;
+                            direct = true;
+                            route = true;
+                            continue;
+                        }
+                        local = seat;
+                        if creator != (seat == 0) || seat >= count {
+                            return Err(RoomError::Protocol);
+                        }
+                        seq = MatchSequencer::with_local(count, 1, seat, 0)
+                            .map_err(|_| RoomError::Protocol)?;
+                        if creator {
+                            deadline = None;
+                        }
+                        emit(Event::Admitted {
+                            seat,
+                            count,
+                            horizon: quality.horizon(),
+                        })?;
+                    }
+                    RoomEvent::Route { direct: d } => {
+                        emit(Event::Route { direct: d })?;
+                        if d != direct {
+                            quality = ConfirmationQuality::default();
+                        }
+                        direct = d;
+                        route = true;
+                        if !creator && !handshake {
+                            let bytes = codec
+                                .encode(&json!({"type":"auth","protocol":1,"ticket":ticket}))
+                                .map_err(|_| RoomError::Protocol)?;
+                            client()?
+                                .send_reliable(bytes)
+                                .map_err(|_| RoomError::Protocol)?;
+                            handshake = true;
+                        }
+                        if negotiating && !d {
+                            fallback = true;
+                        }
+                    }
+                    RoomEvent::Frame {
+                        seat,
+                        bytes,
+                        latest: false,
+                        ..
+                    } => {
+                        if seat >= count {
+                            return Err(RoomError::Protocol);
+                        }
+                        if election.is_some() || roster & (1 << seat) == 0 {
+                            continue;
+                        }
+                        let msg = codec.decode(&bytes).map_err(|_| RoomError::Protocol)?;
+                        if msg.get("matchId").is_some_and(|v| v != &id) {
+                            return Err(RoomError::Protocol);
+                        }
+                        let kind = msg["type"].as_str().ok_or(RoomError::Protocol)?;
+                        if creator && !started && kind == "auth" {
+                            if seat == 0
+                                || seat >= count
+                                || msg["ticket"] != ticket
+                                || msg["protocol"] != 1
+                            {
+                                return Err(RoomError::Protocol);
+                            }
+                            authenticated |= 1 << seat;
+                            send(seat, schema_bytes.clone())?;
+                            send(seat,codec.encode(&json!({"type":"signal","signal":"seat","seat":seat,"tick":count,"seq":1})).map_err(|_|RoomError::Protocol)?)?;
+                        } else if !creator && kind == "schema" && !admitted {
+                            if msg["release"] != release
+                                || msg["matchId"] != id
+                                || msg["wireSchema"] != grid_schema()
+                            {
+                                return Err(RoomError::Protocol);
+                            }
+                            admitted = true;
+                        } else if kind == "signal" {
+                            match msg["signal"].as_str() {
+                                Some("sample") if creator => send(
+                                    seat,
+                                    codec
+                                        .encode(&json!({"type":"signal","signal":"sample"}))
+                                        .map_err(|_| RoomError::Protocol)?,
+                                )?,
+                                Some("seat")
+                                    if !creator
+                                        && admitted
+                                        && (lan || msg["seat"] == local)
+                                        && msg["tick"] == count =>
+                                {
+                                    if lan && ready == 0 {
+                                        let seat: u8 = serde_json::from_value(msg["seat"].clone())
+                                            .map_err(|_| RoomError::Protocol)?;
+                                        if seat == 0 || seat >= count {
+                                            return Err(RoomError::Protocol);
+                                        }
+                                        local = seat;
+                                        seq = MatchSequencer::with_local(count, 1, local, 0)
+                                            .map_err(|_| RoomError::Protocol)?;
+                                        emit(Event::Admitted {
+                                            seat: local,
+                                            count,
+                                            horizon: quality.horizon(),
+                                        })?;
+                                    }
+                                    mesh_host = msg["seq"] == 1;
+                                    ready |= 1 << local
+                                }
+                                Some("ready" | "peer")
+                                    if creator && authenticated & (1 << seat) != 0 =>
+                                {
+                                    if msg["signal"] == "peer" && msg["tick"] == 1 {
+                                        mesh_mask |= 1 << seat;
+                                    }
+                                    // Accept controls from a ready guest while the owner
+                                    // is still loading. Seat zero starts the clock last.
+                                    if !started {
+                                        seq.ready(seat, 1, now).map_err(|_| RoomError::Protocol)?;
+                                    }
+                                    ready |= 1 << seat
+                                }
+                                _ => {}
+                            }
+                        } else if kind == "input"
+                            && local == owner
+                            && seat != local
+                            && ready & (1 << seat) != 0
+                        {
+                            input(
+                                &mut seq,
+                                seat,
+                                msg["seq"].as_u64().ok_or(RoomError::Protocol)?,
+                                &msg["payload"],
+                            )?;
+                        } else if kind == "state" && local != owner && sent_ready {
+                            if direct && count > 2 && seat != owner {
+                                // Packets already queued on a superseded authority edge
+                                // cannot advance the current owner stream.
+                                continue;
+                            }
+                            let step = StateStep {
+                                generation: seq.generation(),
+                                tick: msg["tick"].as_u64().ok_or(RoomError::Protocol)?,
+                                seq: msg["seq"].as_u64().ok_or(RoomError::Protocol)?,
+                                axes: serde_json::from_value(msg["view"]["axes"].clone())
+                                    .map_err(|_| RoomError::Protocol)?,
+                            };
+                            seq.accept_state(&step).map_err(|_| RoomError::Protocol)?;
+                            emit(Event::Frame {
+                                step,
+                                horizon: quality.arrived(received),
+                            })?;
+                        }
+                    }
+                    RoomEvent::Dropped { seat } if started && count > 2 && direct => {
+                        if seat >= count || seat == local {
+                            return Err(RoomError::Protocol);
+                        }
+                        roster &= !(1 << seat);
+                        if roster.count_ones() < 2 {
+                            return Err(RoomError::NotReady);
+                        }
+                        election.get_or_insert_with(|| Instant::now() + ELECTION_TIMEOUT);
+                        let history = (seq.tick().saturating_sub(95).max(1)..=seq.tick())
+                            .filter_map(|n| seq.history(n).map(|a| (n, a.to_vec())))
+                            .collect();
+                        let report = make_report(seq.tick(), &history, &BTreeMap::new(), count)
+                            .map_err(|_| RoomError::Protocol)?;
+                        match client()?.command(RoomCommand::Vote {
+                            members: roster.into(),
+                            report,
+                        }) {
+                            // Another loss can update the transport's mask before its next
+                            // ordered Dropped event reaches this driver.
+                            Ok(()) | Err(RoomError::InvalidCommand) => {}
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    RoomEvent::Host {
+                        seat,
+                        generation,
+                        tick,
+                        replay,
+                    } if generation > seq.generation() => {
+                        if seat >= count || roster & (1 << seat) == 0 || election.is_none() {
+                            return Err(RoomError::Protocol);
+                        }
+                        reconcile(&mut seq, tick, replay, quality.horizon(), &mut emit)?;
+                        let checkpoint = Checkpoint {
+                            owner: seat,
+                            generation,
+                            tick,
+                            axes: seq.axes().to_vec(),
+                        };
+                        seq.elect(seat, generation, &checkpoint, now)
+                            .map_err(|_| RoomError::Protocol)?;
+                        owner = seat;
+                        quality = ConfirmationQuality::default();
+                        election = None;
+                        input_seq = 0;
+                        last = last.or(last_sent);
+                    }
+                    RoomEvent::Failed(error) => return Err(error),
+                    RoomEvent::Closed | RoomEvent::PeerClosed { .. } => {
+                        return Err(RoomError::Closed)
+                    }
+                    _ => {}
+                },
+            }
+            if creator && loaded {
+                ready |= 1;
+            }
+            if !creator && loaded && !sent_ready && ready != 0 {
+                client()?.send_reliable(
+                    codec
+                        .encode(
+                            &json!({"type":"signal","signal":if count>2 && mesh_host && !lan {"peer"} else {"ready"},"tick":1}),
+                        )
+                        .map_err(|_| RoomError::Protocol)?,
+                )
+                .map_err(|_| RoomError::Protocol)?;
+                sent_ready = true;
+                for seat in 0..count {
+                    seq.ready(seat, 1, now).map_err(|_| RoomError::Protocol)?;
+                }
+                deadline = None;
+                started = true;
+            }
+            if creator && !started && ready == full && route {
+                if count > 2 && mesh_mask != full {
+                    fallback = true;
+                }
+                if count > 2 && !direct && !negotiating && !fallback {
+                    client()?
+                        .command(RoomCommand::BeginMesh {
+                            owner: 0,
+                            mask: full,
+                        })
+                        .map_err(|_| RoomError::Protocol)?;
+                    negotiating = true;
+                } else if count == 2 || direct || fallback {
+                    if (lan || fallback) && count > 2 {
+                        let relay = codec
+                            .encode(&json!({"type":"signal","matchId":id,"signal":"relay"}))
+                            .map_err(|_| RoomError::Protocol)?;
+                        for seat in 1..count {
+                            send(seat, relay.clone())?;
+                        }
+                    }
+                    for seat in 0..count {
+                        seq.ready(seat, 1, now).map_err(|_| RoomError::Protocol)?;
+                    }
+                    started = true;
+                    deadline = None;
+                }
+            }
+            if started && election.is_none() && (count == 2 || direct || fallback || seq.tick() > 0)
+            {
+                if let Some(axes) = last.take() {
+                    last_sent = Some(axes);
+                    input_seq += 1;
+                    let payload = controls(&axes);
+                    if local == owner {
+                        input(&mut seq, local, input_seq, &payload)?;
+                    } else {
+                        client()?
+                            .send_reliable(
+                                codec
+                                    .encode(
+                                        &json!({"type":"input","seq":input_seq,"payload":payload}),
+                                    )
+                                    .map_err(|_| RoomError::Protocol)?,
+                            )
+                            .map_err(|_| RoomError::Protocol)?;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn reconcile(
+    seq: &mut MatchSequencer,
+    tick: u64,
+    mut replay: BTreeMap<u64, Vec<i32>>,
+    horizon: PredictionHorizon,
+    emit: &mut impl FnMut(Event) -> Result<(), RoomError>,
+) -> Result<(), RoomError> {
+    if tick < seq.tick() {
+        return Err(RoomError::Protocol);
+    }
+    for recovered in seq.tick() + 1..=tick {
+        let step = StateStep {
+            generation: seq.generation(),
+            tick: recovered,
+            seq: recovered,
+            axes: replay.remove(&recovered).ok_or(RoomError::Protocol)?,
+        };
+        seq.accept_state(&step).map_err(|_| RoomError::Protocol)?;
+        emit(Event::Frame { step, horizon })?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovers_lagging_survivor_before_the_new_owner_advances() {
+        let mut guest = MatchSequencer::with_local(3, 1, 2, 0).unwrap();
+        for seat in 0..3 {
+            guest.ready(seat, 1, 0).unwrap();
+        }
+        let rows = BTreeMap::from([(1, vec![0; 12]), (2, vec![0; 12])]);
+        let mut ticks = Vec::new();
+        let horizon = ConfirmationQuality::default().horizon();
+        reconcile(&mut guest, 2, rows, horizon, &mut |event| {
+            let Event::Frame { step, .. } = event else {
+                panic!("expected an ordered frame")
+            };
+            ticks.push(step.tick);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(ticks, [1, 2]);
+        let checkpoint = Checkpoint {
+            owner: 1,
+            generation: 2,
+            tick: 2,
+            axes: vec![0; 12],
+        };
+        guest.elect(1, 2, &checkpoint, 0).unwrap();
+        let mut step = StateStep {
+            generation: 1,
+            tick: 3,
+            seq: 3,
+            axes: vec![0; 12],
+        };
+        assert!(guest.accept_state(&step).is_err());
+        step.generation = 2;
+        guest.accept_state(&step).unwrap();
+    }
+}

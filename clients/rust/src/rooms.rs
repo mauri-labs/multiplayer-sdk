@@ -12,12 +12,28 @@
 //! - LAN: pinned `wss://` with invite SHA-256 leaf DER
 //! - 3–8 seats: relay, then standalone grid mesh, transfer, and election
 //! - Arena Protobuf v1 behind `arena-protobuf`
+//!
+//! Existing [`RoomSession::create_internet`], [`RoomSession::join_internet`],
+//! and [`RoomSession::connect_lan`] stay Auto-compatible and open immediately.
+//! Policy- and invitation-aware constructors gate [`crate::room_signal::SignalSession`]
+//! until event-driven LAN, then WAN, then relay/Arena evaluation permits a
+//! route. Route, owner, and trust events stay separate.
 
 use std::fmt;
 use std::sync::mpsc::{self, Receiver, SyncSender};
 
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
+
+#[cfg(feature = "native-rooms")]
+use crate::room_invitation::RoomInvitation;
+use crate::room_policy::{
+    OwnerState, PolicyEvent, RoomPolicy, RouteState, SignalingPermission, TrustState,
+};
+#[cfg(feature = "native-rooms")]
+use crate::room_policy::{
+    CandidateKind, PolicyDecision, PolicyError, RoomPolicyEngine, RouteCandidate,
+};
 
 /// Session failure. Validators fail closed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -107,6 +123,22 @@ pub enum RoomCommand {
     Input(serde_json::Value),
     Reconnect,
     Close,
+    /// Event-driven policy input. Generation 0 means the current generation.
+    Policy(PolicyEvent),
+    /// Grant WAN signaling permission for one seat.
+    GrantSignaling {
+        seat: u8,
+    },
+    /// Explicit ranked trust grant. Route changes never set this.
+    SetRanked(bool),
+    /// Explicit reward grant. Requires ranked trust.
+    SetRewards(bool),
+    /// Owner migration. Older generations fail closed.
+    MigrateOwner {
+        seat: u8,
+        generation: u64,
+        tick: u64,
+    },
 }
 
 /// UI event. Payloads remain JS-interoperable bytes.
@@ -139,6 +171,18 @@ pub enum RoomEvent {
         seat: u8,
         generation: u64,
         tick: u64,
+        /// Agreed history tail needed by a survivor behind the elected cursor.
+        replay: std::collections::BTreeMap<u64, Vec<i32>>,
+    },
+    /// Simulation owner. Independent of route and trust.
+    Owner {
+        seat: u8,
+        generation: u64,
+    },
+    /// Authority trust. Independent of the delivery route.
+    Trust {
+        ranked: bool,
+        rewards: bool,
     },
     Linked {
         seat: u8,
@@ -310,12 +354,79 @@ impl RoomEvents {
     }
 }
 
+/// Caller-visible policy snapshot. Route, owner, and trust stay separate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoomPolicySnapshot {
+    pub policy: RoomPolicy,
+    pub effective: RoomPolicy,
+    pub route: RouteState,
+    pub owner: OwnerState,
+    pub trust: TrustState,
+    pub generation: u64,
+    pub signaling: SignalingPermission,
+}
+
+impl RoomPolicySnapshot {
+    fn legacy_auto() -> Self {
+        Self {
+            policy: RoomPolicy::Auto,
+            effective: RoomPolicy::Auto,
+            route: RouteState::idle(),
+            owner: OwnerState::idle(),
+            trust: TrustState::unranked(),
+            generation: 1,
+            signaling: SignalingPermission::Granted,
+        }
+    }
+
+    fn fail_closed() -> Self {
+        Self {
+            policy: RoomPolicy::DirectOnly,
+            effective: RoomPolicy::DirectOnly,
+            route: RouteState::idle(),
+            owner: OwnerState::idle(),
+            trust: TrustState::unranked(),
+            generation: 1,
+            signaling: SignalingPermission::Denied,
+        }
+    }
+
+    #[cfg(feature = "native-rooms")]
+    fn from_engine(engine: &RoomPolicyEngine, gated: bool) -> Self {
+        match engine.effective_policy() {
+            Ok(effective) => Self {
+                policy: engine.local_policy(),
+                effective,
+                route: engine.route().clone(),
+                owner: engine.owner(),
+                trust: engine.trust(),
+                generation: engine.generation(),
+                signaling: if gated {
+                    engine.signaling_permission()
+                } else {
+                    SignalingPermission::Granted
+                },
+            },
+            Err(_) => Self {
+                policy: engine.local_policy(),
+                effective: RoomPolicy::DirectOnly,
+                route: RouteState::idle(),
+                owner: engine.owner(),
+                trust: engine.trust(),
+                generation: engine.generation(),
+                signaling: SignalingPermission::Denied,
+            },
+        }
+    }
+}
+
 /// One runtime session. Commands are queued; events are published to subscribers.
 pub struct RoomSession {
     kind: RoomKind,
     commands: Option<SyncSender<CommandEnvelope>>,
     events: RoomEvents,
     worker: Option<std::thread::JoinHandle<()>>,
+    policy: Arc<Mutex<RoomPolicySnapshot>>,
 }
 
 struct CommandEnvelope {
@@ -331,6 +442,38 @@ impl RoomSession {
 
     pub fn kind(&self) -> RoomKind {
         self.kind
+    }
+
+    /// Latest route/owner/trust snapshot. Idle readers never poll the worker.
+    pub fn policy_snapshot(&self) -> RoomPolicySnapshot {
+        self.policy
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_else(|_| RoomPolicySnapshot::fail_closed())
+    }
+
+    pub fn apply_policy_event(&self, event: PolicyEvent) -> Result<(), RoomError> {
+        self.command(RoomCommand::Policy(event))
+    }
+
+    pub fn grant_signaling(&self, seat: u8) -> Result<(), RoomError> {
+        self.command(RoomCommand::GrantSignaling { seat })
+    }
+
+    pub fn set_ranked(&self, ranked: bool) -> Result<(), RoomError> {
+        self.command(RoomCommand::SetRanked(ranked))
+    }
+
+    pub fn set_rewards(&self, rewards: bool) -> Result<(), RoomError> {
+        self.command(RoomCommand::SetRewards(rewards))
+    }
+
+    pub fn migrate_owner(&self, seat: u8, generation: u64, tick: u64) -> Result<(), RoomError> {
+        self.command(RoomCommand::MigrateOwner {
+            seat,
+            generation,
+            tick,
+        })
     }
 
     /// Queue one command and wait until the worker accepts or rejects it.
@@ -388,25 +531,75 @@ impl Drop for RoomSession {
     }
 }
 
+#[cfg_attr(not(feature = "arena-protobuf"), allow(dead_code))]
 fn spawn_session(
     kind: RoomKind,
-    worker: impl FnOnce(Receiver<CommandEnvelope>, Arc<EventHub>) + Send + 'static,
+    worker: impl FnOnce(Receiver<CommandEnvelope>, Arc<EventHub>, Arc<Mutex<RoomPolicySnapshot>>)
+        + Send
+        + 'static,
+) -> Result<RoomSession, RoomError> {
+    spawn_session_with_policy(kind, RoomPolicySnapshot::legacy_auto(), worker)
+}
+
+fn spawn_session_with_policy(
+    kind: RoomKind,
+    snapshot: RoomPolicySnapshot,
+    worker: impl FnOnce(Receiver<CommandEnvelope>, Arc<EventHub>, Arc<Mutex<RoomPolicySnapshot>>)
+        + Send
+        + 'static,
 ) -> Result<RoomSession, RoomError> {
     let hub = Arc::new(EventHub::new());
     let events = RoomEvents {
         inner: Arc::clone(&hub),
     };
+    let policy = Arc::new(Mutex::new(snapshot));
+    let worker_policy = Arc::clone(&policy);
     let (tx, rx) = mpsc::sync_channel(32);
     let join = std::thread::Builder::new()
         .name("native-room".into())
-        .spawn(move || worker(rx, hub))
+        .spawn(move || worker(rx, hub, worker_policy))
         .map_err(|_| RoomError::Transport("room worker failed".into()))?;
     Ok(RoomSession {
         kind,
         commands: Some(tx),
         events,
         worker: Some(join),
+        policy,
     })
+}
+
+#[cfg(feature = "native-rooms")]
+fn policy_error(err: PolicyError) -> RoomError {
+    RoomError::Transport(err.to_string())
+}
+
+#[cfg(feature = "native-rooms")]
+fn invitation_error(err: crate::room_invitation::InvitationError) -> RoomError {
+    RoomError::Transport(err.to_string())
+}
+
+#[cfg(feature = "native-rooms")]
+fn decode_hex32(value: &str) -> Result<Vec<u8>, RoomError> {
+    if value.len() != 64 || !value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(RoomError::InvalidConfig);
+    }
+    let mut out = Vec::with_capacity(32);
+    let bytes = value.as_bytes();
+    for index in 0..32 {
+        let hi = hex_nibble(bytes[index * 2])?;
+        let lo = hex_nibble(bytes[index * 2 + 1])?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
+#[cfg(feature = "native-rooms")]
+fn hex_nibble(byte: u8) -> Result<u8, RoomError> {
+    match byte {
+        b'0'..=b'9' => Ok(byte - b'0'),
+        b'a'..=b'f' => Ok(byte - b'a' + 10),
+        _ => Err(RoomError::InvalidConfig),
+    }
 }
 
 fn reply(envelope: CommandEnvelope, result: Result<(), RoomError>) {
@@ -498,26 +691,170 @@ impl RoomSession {
     }
 
     fn open_internet(config: RoomConfig, creator: bool) -> Result<Self, RoomError> {
+        Self::open_internet_with_policy(config, creator, RoomPolicy::Auto, false, false, None)
+    }
+
+    /// Create a room that enforces `policy` and gates signaling until permitted.
+    pub fn create_internet_with_policy(
+        config: RoomConfig,
+        policy: RoomPolicy,
+    ) -> Result<Self, RoomError> {
+        Self::open_internet_with_policy(config, true, policy, false, true, None)
+    }
+
+    /// Join a room that enforces `policy` and gates signaling until permitted.
+    pub fn join_internet_with_policy(
+        config: RoomConfig,
+        policy: RoomPolicy,
+    ) -> Result<Self, RoomError> {
+        Self::open_internet_with_policy(config, false, policy, false, true, None)
+    }
+
+    /// Create from a validated invitation. Application URL adapters stay outside.
+    pub fn create_internet_from_invitation(
+        invitation: RoomInvitation,
+        config: RoomConfig,
+        policy: RoomPolicy,
+    ) -> Result<Self, RoomError> {
+        Self::open_invitation_internet(invitation, config, true, policy)
+    }
+
+    /// Join from a validated invitation.
+    pub fn join_internet_from_invitation(
+        invitation: RoomInvitation,
+        config: RoomConfig,
+        policy: RoomPolicy,
+    ) -> Result<Self, RoomError> {
+        Self::open_invitation_internet(invitation, config, false, policy)
+    }
+
+    fn open_invitation_internet(
+        invitation: RoomInvitation,
+        mut config: RoomConfig,
+        creator: bool,
+        policy: RoomPolicy,
+    ) -> Result<Self, RoomError> {
+        invitation.validate().map_err(invitation_error)?;
+        if config.room != invitation.room
+            || config.ticket != invitation.ticket
+            || config.count != invitation.count
+            || config.release != invitation.content_release
+        {
+            return Err(RoomError::InvalidConfig);
+        }
+        config.release = invitation.content_release.clone();
+        let lan = invitation_lan(&invitation)?;
+        Self::open_internet_with_policy(config, creator, policy, false, true, lan)
+    }
+
+    fn open_internet_with_policy(
+        config: RoomConfig,
+        creator: bool,
+        policy: RoomPolicy,
+        ranked: bool,
+        gate: bool,
+        lan: Option<InvitationLan>,
+    ) -> Result<Self, RoomError> {
         if config.mode != RoomMode::Rendezvous {
             return Err(RoomError::InvalidConfig);
         }
+        crate::room_policy::validate_policy_for_trust(policy, ranked).map_err(policy_error)?;
         config
             .validate(unix_now_ms())
             .map_err(|err| RoomError::Transport(err.to_string()))?;
-        spawn_session(RoomKind::Internet, move |rx, hub| {
-            native::run_internet(config, creator, rx, hub);
+        let engine = RoomPolicyEngine::new(config.count, policy, ranked).map_err(policy_error)?;
+        let snapshot = RoomPolicySnapshot::from_engine(&engine, gate);
+        let view_engine = engine.clone();
+        spawn_session_with_policy(RoomKind::Internet, snapshot, move |rx, hub, view| {
+            native::run_internet(
+                config,
+                creator,
+                rx,
+                hub,
+                view,
+                SessionLaunch {
+                    engine: view_engine,
+                    gate,
+                    lan,
+                },
+            );
         })
     }
 
     /// Connect a LAN `wss://` room pinned to the invite SHA-256 leaf DER.
     pub fn connect_lan(config: LanConfig) -> Result<Self, RoomError> {
+        Self::connect_lan_with_policy(config, RoomPolicy::Auto, false)
+    }
+
+    /// Connect LAN under an explicit policy. `ServerOnly` fails closed.
+    pub fn connect_lan_with_policy(
+        config: LanConfig,
+        policy: RoomPolicy,
+        gate: bool,
+    ) -> Result<Self, RoomError> {
+        if policy == RoomPolicy::ServerOnly {
+            return Err(RoomError::InvalidConfig);
+        }
         config
             .admit()
             .map_err(|err| RoomError::Transport(err.to_string()))?;
-        spawn_session(RoomKind::Lan, move |rx, hub| {
-            native::run_lan(config, rx, hub);
+        let engine = RoomPolicyEngine::new(2, policy, false).map_err(policy_error)?;
+        let snapshot = RoomPolicySnapshot::from_engine(&engine, gate);
+        spawn_session_with_policy(RoomKind::Lan, snapshot, move |rx, hub, view| {
+            native::run_lan(config, rx, hub, view, engine, gate);
         })
     }
+
+    /// Connect the first invitation LAN endpoint with the invitation fingerprint.
+    pub fn connect_lan_from_invitation(
+        invitation: RoomInvitation,
+        policy: RoomPolicy,
+    ) -> Result<Self, RoomError> {
+        invitation.validate().map_err(invitation_error)?;
+        let endpoint = invitation
+            .lan_endpoints
+            .first()
+            .cloned()
+            .ok_or(RoomError::InvalidConfig)?;
+        let fingerprint = invitation
+            .tls_fingerprint
+            .as_deref()
+            .ok_or(RoomError::InvalidConfig)?;
+        let pin = decode_hex32(fingerprint)?;
+        let mut config = LanConfig::peer_room(endpoint, pin);
+        config.encoding = crate::room_transport::Encoding::StrictProtobuf;
+        Self::connect_lan_with_policy(config, policy, true)
+    }
+}
+
+/// Optional LAN material carried from a validated invitation.
+#[cfg(feature = "native-rooms")]
+#[derive(Clone)]
+struct InvitationLan {
+    endpoints: Vec<String>,
+    pin: Vec<u8>,
+}
+
+#[cfg(feature = "native-rooms")]
+fn invitation_lan(invitation: &RoomInvitation) -> Result<Option<InvitationLan>, RoomError> {
+    if invitation.lan_endpoints.is_empty() {
+        return Ok(None);
+    }
+    let fingerprint = invitation
+        .tls_fingerprint
+        .as_deref()
+        .ok_or(RoomError::InvalidConfig)?;
+    Ok(Some(InvitationLan {
+        endpoints: invitation.lan_endpoints.clone(),
+        pin: decode_hex32(fingerprint)?,
+    }))
+}
+
+#[cfg(feature = "native-rooms")]
+struct SessionLaunch {
+    engine: RoomPolicyEngine,
+    gate: bool,
+    lan: Option<InvitationLan>,
 }
 
 #[cfg(all(feature = "native-rooms", feature = "arena-protobuf"))]
@@ -529,7 +866,7 @@ impl RoomSession {
             crate::room_signal::validate_signal_url(&url).map_err(|_| RoomError::InvalidConfig)?;
         let tls =
             crate::room_signal::tls_attachment(&url, None).map_err(|_| RoomError::InvalidConfig)?;
-        spawn_session(RoomKind::Arena, move |rx, hub| {
+        spawn_session(RoomKind::Arena, move |rx, hub, _view| {
             let run = || -> Result<(), RoomError> {
                 tokio::runtime::Builder::new_current_thread()
                     .enable_all()
@@ -570,7 +907,7 @@ impl RoomSession {
         if ticket.is_empty() {
             return Err(RoomError::InvalidConfig);
         }
-        spawn_session(RoomKind::Arena, move |rx, hub| {
+        spawn_session(RoomKind::Arena, move |rx, hub, _view| {
             native::run_arena(url, match_id, ticket, tls_roots, rx, hub);
         })
     }
@@ -581,7 +918,7 @@ impl RoomSession {
     /// Sans-I/O Arena adapter session used when native sockets are not compiled.
     pub fn arena_adapter(match_id: impl Into<String>) -> Result<Self, RoomError> {
         let match_id = match_id.into();
-        spawn_session(RoomKind::Arena, move |rx, hub| {
+        spawn_session(RoomKind::Arena, move |rx, hub, _view| {
             run_arena_adapter(match_id, rx, hub);
         })
     }
@@ -614,6 +951,13 @@ fn run_arena_adapter(match_id: String, rx: Receiver<CommandEnvelope>, hub: Arc<E
             RoomCommand::SendMatch(_) | RoomCommand::SendReliable(_) => {
                 reply(envelope, Err(RoomError::NotReady));
             }
+            RoomCommand::Policy(_)
+            | RoomCommand::GrantSignaling { .. }
+            | RoomCommand::SetRanked(_)
+            | RoomCommand::SetRewards(_)
+            | RoomCommand::MigrateOwner { .. } => {
+                reply(envelope, Err(RoomError::InvalidCommand));
+            }
             _ => reply(envelope, Err(RoomError::InvalidCommand)),
         }
     }
@@ -641,6 +985,8 @@ mod native {
         creator: bool,
         rx: Receiver<CommandEnvelope>,
         hub: Arc<EventHub>,
+        view: Arc<Mutex<RoomPolicySnapshot>>,
+        launch: SessionLaunch,
     ) {
         let runtime = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -653,7 +999,188 @@ mod native {
                 return;
             }
         };
-        runtime.block_on(internet_loop(config, creator, rx, hub));
+        let gated = launch.gate;
+        let encoding = config.encoding;
+        let lan_material = launch.lan.clone();
+        let mut policy = PolicyCore::new(launch.engine, view, launch.gate);
+        if gated {
+            seed_policy_candidates(&mut policy, &config, lan_material.as_ref());
+            match runtime.block_on(wait_for_route(
+                &mut policy,
+                &rx,
+                &hub,
+                lan_material.is_some(),
+            )) {
+                GateOutcome::Closed => {
+                    hub.push(RoomEvent::Closed);
+                    hub.close();
+                    return;
+                }
+                GateOutcome::Failed(err) => {
+                    hub.push(RoomEvent::Failed(err));
+                    hub.push(RoomEvent::Closed);
+                    hub.close();
+                    return;
+                }
+                GateOutcome::Lan { endpoint } => {
+                    let Some(lan) = lan_material else {
+                        hub.push(RoomEvent::Failed(RoomError::InvalidConfig));
+                        hub.push(RoomEvent::Closed);
+                        hub.close();
+                        return;
+                    };
+                    let mut lan_config = LanConfig::peer_room(endpoint, lan.pin);
+                    lan_config.encoding = encoding;
+                    run_lan(
+                        lan_config,
+                        rx,
+                        hub,
+                        policy.view.clone(),
+                        policy.engine,
+                        false,
+                    );
+                    return;
+                }
+                GateOutcome::Signal => {}
+            }
+        }
+        runtime.block_on(internet_loop(config, creator, rx, hub, policy));
+    }
+
+    fn seed_policy_candidates(
+        policy: &mut PolicyCore,
+        _config: &RoomConfig,
+        lan: Option<&InvitationLan>,
+    ) {
+        let generation = policy.engine.generation();
+        if let Some(lan) = lan {
+            for (index, endpoint) in lan.endpoints.iter().enumerate() {
+                let last = policy.engine.apply(PolicyEvent::CandidateAvailable {
+                    candidate: RouteCandidate::lan(endpoint.clone(), format!("lan{index}"), false),
+                    generation,
+                });
+                policy.note(last);
+            }
+        }
+        let mut last = match policy.engine.effective_policy() {
+            Ok(RoomPolicy::ServerOnly) if policy.engine.trust().ranked => {
+                policy.engine.apply(PolicyEvent::CandidatesSettled { generation })
+            }
+            Ok(RoomPolicy::ServerOnly) => policy.engine.apply(PolicyEvent::CandidateAvailable {
+                candidate: RouteCandidate::relay("relay"),
+                generation,
+            }),
+            Ok(_) => policy.engine.apply(PolicyEvent::CandidateAvailable {
+                candidate: RouteCandidate::wan("wan", true),
+                generation,
+            }),
+            Err(err) => PolicyDecision::Failed(err),
+        };
+        if lan.is_none() {
+            last = policy
+                .engine
+                .apply(PolicyEvent::CandidatesSettled { generation });
+        }
+        policy.note(last);
+    }
+
+    enum GateOutcome {
+        Signal,
+        Lan { endpoint: String },
+        Failed(RoomError),
+        Closed,
+    }
+
+    async fn wait_for_route(
+        policy: &mut PolicyCore,
+        rx: &Receiver<CommandEnvelope>,
+        hub: &Arc<EventHub>,
+        can_lan: bool,
+    ) -> GateOutcome {
+        hub.push(RoomEvent::Phase(RoomPhase::Connecting));
+        loop {
+            match rx.try_recv() {
+                Ok(envelope) => {
+                    let close = matches!(envelope.command, RoomCommand::Close);
+                    let result = policy.handle_preconnect(envelope.command.clone(), hub);
+                    reply(envelope, result);
+                    if close {
+                        return GateOutcome::Closed;
+                    }
+                    continue;
+                }
+                Err(TryRecvError::Disconnected) => return GateOutcome::Closed,
+                Err(TryRecvError::Empty) => {}
+            }
+            match policy.decide() {
+                PolicyDecision::Selected { candidate, .. } => match candidate.kind {
+                    CandidateKind::Lan if can_lan => {
+                        return GateOutcome::Lan {
+                            endpoint: candidate.id,
+                        };
+                    }
+                    CandidateKind::Lan => {
+                        let _ = policy.apply(
+                            PolicyEvent::RouteFailed {
+                                id: candidate.id,
+                                generation: policy.engine.generation(),
+                            },
+                            hub,
+                        );
+                    }
+                    CandidateKind::WanWebRtc => {
+                        if policy.engine.signaling_allowed().is_ok() {
+                            return GateOutcome::Signal;
+                        }
+                    }
+                    CandidateKind::Relay | CandidateKind::Arena => {
+                        if policy.engine.trust().ranked
+                            && candidate.kind != CandidateKind::Arena
+                        {
+                            let _ = policy.apply(
+                                PolicyEvent::RouteFailed {
+                                    id: candidate.id,
+                                    generation: policy.engine.generation(),
+                                },
+                                hub,
+                            );
+                            continue;
+                        }
+                        if policy.may_send_server() {
+                            return GateOutcome::Signal;
+                        }
+                        return GateOutcome::Failed(policy_error(
+                            PolicyError::DirectOnlyNoServerSend,
+                        ));
+                    }
+                },
+                PolicyDecision::Waiting {
+                    reason: crate::room_policy::WaitReason::NoServerPathYet,
+                    ..
+                } if policy.may_send_server() && !policy.engine.trust().ranked => {
+                    let generation = policy.engine.generation();
+                    let _ = policy.apply(
+                        PolicyEvent::CandidateAvailable {
+                            candidate: RouteCandidate::relay("relay"),
+                            generation,
+                        },
+                        hub,
+                    );
+                    continue;
+                }
+                PolicyDecision::Waiting { .. } | PolicyDecision::IgnoredStale => {}
+                PolicyDecision::Failed(err) => return GateOutcome::Failed(policy_error(err)),
+            }
+            let Some(envelope) = recv_async(rx, hub).await else {
+                return GateOutcome::Closed;
+            };
+            let close = matches!(envelope.command, RoomCommand::Close);
+            let result = policy.handle_preconnect(envelope.command.clone(), hub);
+            reply(envelope, result);
+            if close {
+                return GateOutcome::Closed;
+            }
+        }
     }
 
     async fn internet_loop(
@@ -661,6 +1188,7 @@ mod native {
         creator: bool,
         rx: Receiver<CommandEnvelope>,
         hub: Arc<EventHub>,
+        policy: PolicyCore,
     ) {
         hub.push(RoomEvent::Phase(RoomPhase::Connecting));
         let mut session = match SignalSession::connect(config.clone(), creator).await {
@@ -672,7 +1200,7 @@ mod native {
                 return;
             }
         };
-        let mut state = InternetState::new(config, creator);
+        let mut state = InternetState::new(config, creator, policy);
         loop {
             state.pump_rtc(&mut session, &hub).await;
             if state.closed {
@@ -770,6 +1298,157 @@ mod native {
         }
     }
 
+    struct PolicyCore {
+        engine: RoomPolicyEngine,
+        view: Arc<Mutex<RoomPolicySnapshot>>,
+        gate: bool,
+        last: PolicyDecision,
+    }
+
+    impl PolicyCore {
+        fn new(
+            engine: RoomPolicyEngine,
+            view: Arc<Mutex<RoomPolicySnapshot>>,
+            gate: bool,
+        ) -> Self {
+            let mut core = Self {
+                engine,
+                view,
+                gate,
+                last: PolicyDecision::Waiting {
+                    effective: RoomPolicy::Auto,
+                    reason: crate::room_policy::WaitReason::CandidatesOpen,
+                },
+            };
+            core.sync();
+            core
+        }
+
+        fn sync(&mut self) {
+            if let Ok(mut slot) = self.view.lock() {
+                *slot = RoomPolicySnapshot::from_engine(&self.engine, self.gate);
+            }
+        }
+
+        fn effective(&self) -> RoomPolicy {
+            self.engine
+                .effective_policy()
+                .unwrap_or(RoomPolicy::DirectOnly)
+        }
+
+        fn may_send_server(&self) -> bool {
+            self.engine.may_send_relay_or_server().unwrap_or(false)
+        }
+
+        fn signaling_permitted(&self) -> bool {
+            !self.gate || self.engine.signaling_allowed().is_ok()
+        }
+
+        fn decide(&self) -> PolicyDecision {
+            self.last.clone()
+        }
+
+        fn note(&mut self, decision: PolicyDecision) -> PolicyDecision {
+            self.last = decision.clone();
+            self.sync();
+            decision
+        }
+
+        fn apply(&mut self, event: PolicyEvent, hub: &EventHub) -> Result<(), RoomError> {
+            let before_owner = self.engine.owner();
+            let before_trust = self.engine.trust();
+            let decision = self.engine.apply(event);
+            match self.note(decision) {
+                PolicyDecision::Failed(err) => Err(policy_error(err)),
+                PolicyDecision::IgnoredStale => Err(policy_error(PolicyError::StaleGeneration)),
+                _ => {
+                    let owner = self.engine.owner();
+                    if owner != before_owner {
+                        if let Some(seat) = owner.seat {
+                            hub.push(RoomEvent::Owner {
+                                seat,
+                                generation: owner.generation,
+                            });
+                        }
+                    }
+                    if self.engine.trust() != before_trust {
+                        let trust = self.engine.trust();
+                        hub.push(RoomEvent::Trust {
+                            ranked: trust.ranked,
+                            rewards: trust.rewards,
+                        });
+                    }
+                    Ok(())
+                }
+            }
+        }
+
+        fn handle_preconnect(
+            &mut self,
+            command: RoomCommand,
+            hub: &EventHub,
+        ) -> Result<(), RoomError> {
+            match command {
+                RoomCommand::Close => Ok(()),
+                RoomCommand::Policy(event) => self.apply(event, hub),
+                RoomCommand::GrantSignaling { seat } => self.apply(
+                    PolicyEvent::SignalingGrant {
+                        seat,
+                        generation: self.engine.generation(),
+                    },
+                    hub,
+                ),
+                RoomCommand::SetRanked(ranked) => {
+                    self.engine
+                        .set_ranked(ranked, self.engine.generation())
+                        .map_err(policy_error)?;
+                    let generation = self.engine.generation();
+                    let decision = self.engine.apply(PolicyEvent::CandidatesSettled { generation });
+                    let _ = self.note(decision);
+                    let trust = self.engine.trust();
+                    hub.push(RoomEvent::Trust {
+                        ranked: trust.ranked,
+                        rewards: trust.rewards,
+                    });
+                    Ok(())
+                }
+                RoomCommand::SetRewards(rewards) => {
+                    self.engine
+                        .set_rewards(rewards, self.engine.generation())
+                        .map_err(policy_error)?;
+                    self.sync();
+                    let trust = self.engine.trust();
+                    hub.push(RoomEvent::Trust {
+                        ranked: trust.ranked,
+                        rewards: trust.rewards,
+                    });
+                    Ok(())
+                }
+                RoomCommand::MigrateOwner {
+                    seat,
+                    generation,
+                    tick: _,
+                } => {
+                    self.engine
+                        .migrate_owner(seat, generation)
+                        .map_err(policy_error)?;
+                    self.sync();
+                    hub.push(RoomEvent::Owner { seat, generation });
+                    Ok(())
+                }
+                _ => Err(RoomError::NotReady),
+            }
+        }
+    }
+
+    const MAX_CUTOVER_FRAMES: usize = 64;
+
+    struct CutoverFrame {
+        members: u16,
+        seat: u8,
+        bytes: Vec<u8>,
+    }
+
     struct InternetState {
         config: RoomConfig,
         creator: bool,
@@ -780,16 +1459,18 @@ mod native {
         mesh: Option<GridMesh<SystemClock>>,
         packets: PacketWindow,
         votes: BTreeMap<u8, SurvivalVote>,
+        cutover_frames: Vec<CutoverFrame>,
         linked: u8,
         committed: u8,
         heartbeat: Option<tokio::time::Instant>,
         closed: bool,
+        policy: PolicyCore,
         #[cfg(feature = "arena-protobuf")]
         codec: Option<arena_wire::Codec>,
     }
 
     impl InternetState {
-        fn new(config: RoomConfig, creator: bool) -> Self {
+        fn new(config: RoomConfig, creator: bool, policy: PolicyCore) -> Self {
             Self {
                 seat: if creator { 0 } else { 0 },
                 config,
@@ -800,13 +1481,20 @@ mod native {
                 mesh: None,
                 packets: PacketWindow::new(),
                 votes: BTreeMap::new(),
+                cutover_frames: Vec::new(),
                 linked: 0,
                 committed: 0,
                 heartbeat: None,
                 closed: false,
+                policy,
                 #[cfg(feature = "arena-protobuf")]
                 codec: None,
             }
+        }
+
+        fn fail_direct_only(&mut self, hub: &EventHub) {
+            hub.push(RoomEvent::Failed(policy_error(PolicyError::NoDirectRoute)));
+            self.closed = true;
         }
 
         fn keepalive(&mut self) {
@@ -872,8 +1560,12 @@ mod native {
                     }
                 }
                 if phase == GridPhase::Relay && self.phase == RoomPhase::Mesh {
-                    self.phase = RoomPhase::Relay;
-                    let _ = self.broadcast_signal(session, "relay").await;
+                    if !self.policy.may_send_server() {
+                        self.fail_direct_only(hub);
+                    } else {
+                        self.phase = RoomPhase::Relay;
+                        let _ = self.broadcast_signal(session, "relay").await;
+                    }
                 }
             }
         }
@@ -925,12 +1617,33 @@ mod native {
                 SignalEvent::StartRtc { initiator } => {
                     self.phase = RoomPhase::Negotiating;
                     hub.push(RoomEvent::Phase(self.phase));
+                    let effective = self.policy.effective();
+                    if effective == RoomPolicy::ServerOnly {
+                        let _ = session.on_rtc_closed().await;
+                        return;
+                    }
+                    if self.policy.gate && !self.policy.signaling_permitted() {
+                        hub.push(RoomEvent::Failed(policy_error(
+                            PolicyError::SignalingBeforePermission,
+                        )));
+                        self.closed = true;
+                        return;
+                    }
+                    let mut ice = self.config.ice.clone();
+                    let relay_only = if effective == RoomPolicy::DirectOnly {
+                        ice.relay_only = false;
+                        false
+                    } else {
+                        ice.relay_only || effective == RoomPolicy::ServerOnly
+                    };
                     let mut link = PeerLink::new(
                         initiator,
-                        self.config.ice.clone(),
-                        false,
+                        ice,
+                        relay_only,
                         LinkDriver::Native,
                     );
+                    link.set_policy(effective);
+                    link.set_signaling_allowed(self.policy.signaling_permitted());
                     match link.start(false) {
                         Ok(()) => {
                             for text in link.drain_signals() {
@@ -939,7 +1652,11 @@ mod native {
                             self.link = Some(link);
                         }
                         Err(_) => {
-                            let _ = session.on_rtc_closed().await;
+                            if effective == RoomPolicy::DirectOnly {
+                                self.fail_direct_only(hub);
+                            } else {
+                                let _ = session.on_rtc_closed().await;
+                            }
                         }
                     }
                 }
@@ -961,6 +1678,10 @@ mod native {
                     self.handle_match(slot, payload, session, hub).await;
                 }
                 SignalEvent::Route(kind) => {
+                    if kind == RouteKind::Relay && !self.policy.may_send_server() {
+                        self.fail_direct_only(hub);
+                        return;
+                    }
                     self.route_direct = kind == RouteKind::Direct;
                     // Only full meshes have silent non-owner edges. On a
                     // two-seat channel the browser expects game frames only.
@@ -1005,16 +1726,24 @@ mod native {
                     self.send_bytes(session, bytes, false).await
                 }
                 RoomCommand::SendLatest(bytes) => self.send_bytes(session, bytes, true).await,
-                RoomCommand::Relay { seat, payload } => session
-                    .relay_match(seat, &payload)
-                    .await
-                    .map_err(|err| RoomError::Transport(err.to_string())),
+                RoomCommand::Relay { seat, payload } => {
+                    if !self.policy.may_send_server() {
+                        return Err(policy_error(PolicyError::DirectOnlyNoServerSend));
+                    }
+                    session
+                        .relay_match(seat, &payload)
+                        .await
+                        .map_err(|err| RoomError::Transport(err.to_string()))
+                }
                 RoomCommand::Signal { seat, text } => {
                     self.send_mesh_text(session, seat, &text).await
                 }
                 RoomCommand::BeginMesh { owner, mask } => {
                     if !self.creator || owner != 0 || mask != (u8::MAX >> (8 - self.config.count)) {
                         return Err(RoomError::InvalidCommand);
+                    }
+                    if !self.policy.effective().allows_direct() {
+                        return Err(policy_error(PolicyError::NoPermittedRoute));
                     }
                     let mesh = self.mesh.as_mut().ok_or(RoomError::NotReady)?;
                     mesh.begin_mesh(owner, mask)
@@ -1064,6 +1793,55 @@ mod native {
                     self.closed = true;
                     Ok(())
                 }
+                RoomCommand::Policy(event) => {
+                    if let PolicyEvent::MemberPolicy { seat, policy, .. } = event {
+                        if let Some(mesh) = self.mesh.as_mut() {
+                            mesh.set_member_policy(seat, policy)
+                                .map_err(|err| RoomError::Transport(err.to_string()))?;
+                        }
+                    }
+                    self.policy.apply(event, hub)
+                }
+                RoomCommand::GrantSignaling { seat } => {
+                    self.policy.handle_preconnect(RoomCommand::GrantSignaling { seat }, hub)?;
+                    if let Some(link) = self.link.as_mut() {
+                        link.set_signaling_allowed(self.policy.signaling_permitted());
+                    }
+                    Ok(())
+                }
+                RoomCommand::SetRanked(ranked) => {
+                    self.policy
+                        .handle_preconnect(RoomCommand::SetRanked(ranked), hub)
+                }
+                RoomCommand::SetRewards(rewards) => {
+                    self.policy
+                        .handle_preconnect(RoomCommand::SetRewards(rewards), hub)
+                }
+                RoomCommand::MigrateOwner {
+                    seat,
+                    generation,
+                    tick,
+                } => {
+                    if let Some(mesh) = self.mesh.as_mut() {
+                        mesh.migrate_owner(seat, generation, tick)
+                            .map_err(|err| RoomError::Transport(err.to_string()))?;
+                    }
+                    self.policy.handle_preconnect(
+                        RoomCommand::MigrateOwner {
+                            seat,
+                            generation,
+                            tick,
+                        },
+                        hub,
+                    )?;
+                    hub.push(RoomEvent::Host {
+                        seat,
+                        generation,
+                        tick,
+                        replay: Default::default(),
+                    });
+                    Ok(())
+                }
             }
         }
 
@@ -1104,6 +1882,9 @@ mod native {
             }
             if latest {
                 return Err(RoomError::InvalidCommand);
+            }
+            if !self.policy.may_send_server() {
+                return Err(policy_error(PolicyError::DirectOnlyNoServerSend));
             }
             if self.creator && self.config.count > 2 {
                 return Err(RoomError::InvalidCommand);
@@ -1264,6 +2045,10 @@ mod native {
                 return;
             }
             if text == "relay" {
+                if !self.policy.may_send_server() {
+                    self.fail_direct_only(hub);
+                    return;
+                }
                 self.route_direct = false;
                 self.phase = RoomPhase::Relay;
                 hub.push(RoomEvent::Route { direct: false });
@@ -1274,7 +2059,7 @@ mod native {
         }
 
         fn try_elect(&mut self, hub: &EventHub) {
-            let events = {
+            let (events, mut replay) = {
                 let Some(mesh) = self.mesh.as_mut() else {
                     return;
                 };
@@ -1294,17 +2079,29 @@ mod native {
                     false,
                 ) {
                     Ok(result) => {
+                        if let Err(error) = mesh.apply_election(&result) {
+                            hub.push(RoomEvent::Failed(RoomError::Transport(error.to_string())));
+                            return;
+                        }
                         self.committed = mesh.mask();
-                        let _ = mesh.apply_election(&result);
-                        mesh.drain_events()
+                        (mesh.drain_events(), result.rows)
                     }
                     Err(_) => return,
                 }
             };
             for event in events {
-                self.on_mesh_event(event, hub);
+                if matches!(&event, MeshEvent::Host { .. }) {
+                    self.on_mesh_event_with_replay(event, hub, std::mem::take(&mut replay));
+                } else {
+                    self.on_mesh_event(event, hub);
+                }
             }
             self.votes.clear();
+            for frame in std::mem::take(&mut self.cutover_frames) {
+                if frame.members == u16::from(self.committed) {
+                    self.publish_mesh_frame(frame.seat, frame.bytes, false, hub);
+                }
+            }
         }
 
         fn start_mesh_relay(&mut self, hub: &EventHub) {
@@ -1319,10 +2116,21 @@ mod native {
                 LinkDriver::Native,
             ) {
                 Ok(mut mesh) => {
+                    let effective = self.policy.effective();
+                    mesh.set_policy(effective);
                     let _ = mesh.admit(self.seat);
-                    if mesh.start_relay().is_ok() {
+                    let started = if effective == RoomPolicy::DirectOnly {
+                        mesh.start_direct()
+                    } else {
+                        mesh.start_relay()
+                    };
+                    if started.is_ok() {
                         self.mesh = Some(mesh);
-                        self.phase = RoomPhase::Relay;
+                        self.phase = if effective == RoomPolicy::DirectOnly {
+                            RoomPhase::Mesh
+                        } else {
+                            RoomPhase::Relay
+                        };
                         hub.push(RoomEvent::Phase(self.phase));
                     }
                 }
@@ -1397,7 +2205,11 @@ mod native {
                     }
                 }
                 MeshEvent::Closed => {
-                    let _ = session.on_rtc_closed().await;
+                    if self.policy.effective() == RoomPolicy::DirectOnly {
+                        self.fail_direct_only(hub);
+                    } else {
+                        let _ = session.on_rtc_closed().await;
+                    }
                 }
                 MeshEvent::Failed(err) => {
                     hub.push(RoomEvent::Failed(RoomError::Transport(err.to_string())));
@@ -1406,7 +2218,26 @@ mod native {
             }
         }
 
+        fn publish_mesh_frame(&mut self, seat: u8, bytes: Vec<u8>, latest: bool, hub: &EventHub) {
+            let seq = self.decode_seq(&bytes);
+            hub.push(RoomEvent::Frame {
+                seat,
+                bytes,
+                latest,
+                seq,
+            });
+        }
+
         fn on_mesh_event(&mut self, event: MeshEvent, hub: &EventHub) {
+            self.on_mesh_event_with_replay(event, hub, Default::default());
+        }
+
+        fn on_mesh_event_with_replay(
+            &mut self,
+            event: MeshEvent,
+            hub: &EventHub,
+            replay: std::collections::BTreeMap<u64, Vec<i32>>,
+        ) {
             match event {
                 MeshEvent::EdgeFrame {
                     seat,
@@ -1430,13 +2261,25 @@ mod native {
                             }
                         }
                     }
-                    let seq = self.decode_seq(&bytes);
-                    hub.push(RoomEvent::Frame {
-                        seat,
-                        bytes,
-                        latest,
-                        seq,
-                    });
+                    if !latest {
+                        if let Some(vote) = self.votes.get(&seat) {
+                            // The vote follows the sender's last old-authority frame
+                            // on this reliable edge. A faster survivor may already send
+                            // new frames while local quorum is still being assembled.
+                            if self.cutover_frames.len() >= MAX_CUTOVER_FRAMES {
+                                hub.push(RoomEvent::Failed(RoomError::QueueFull));
+                                self.closed = true;
+                            } else {
+                                self.cutover_frames.push(CutoverFrame {
+                                    members: vote.members,
+                                    seat,
+                                    bytes,
+                                });
+                            }
+                            return;
+                        }
+                    }
+                    self.publish_mesh_frame(seat, bytes, latest, hub);
                 }
                 MeshEvent::Linked { seat } => hub.push(RoomEvent::Linked { seat }),
                 MeshEvent::Dropped { seat } => hub.push(RoomEvent::Dropped { seat }),
@@ -1444,11 +2287,23 @@ mod native {
                     seat,
                     generation,
                     tick,
-                } => hub.push(RoomEvent::Host {
-                    seat,
-                    generation,
-                    tick,
-                }),
+                } => {
+                    hub.push(RoomEvent::Host {
+                        seat,
+                        generation,
+                        tick,
+                        replay,
+                    });
+                    if self
+                        .policy
+                        .engine
+                        .migrate_owner(seat, generation)
+                        .is_ok()
+                    {
+                        self.policy.sync();
+                        hub.push(RoomEvent::Owner { seat, generation });
+                    }
+                }
                 MeshEvent::Route(kind) => hub.push(RoomEvent::Route {
                     direct: kind == RouteKind::Direct,
                 }),
@@ -1485,7 +2340,15 @@ mod native {
         }
     }
 
-    pub fn run_lan(config: LanConfig, rx: Receiver<CommandEnvelope>, hub: Arc<EventHub>) {
+    pub fn run_lan(
+        config: LanConfig,
+        rx: Receiver<CommandEnvelope>,
+        hub: Arc<EventHub>,
+        view: Arc<Mutex<RoomPolicySnapshot>>,
+        engine: RoomPolicyEngine,
+        gate: bool,
+    ) {
+        let mut policy = PolicyCore::new(engine, view, gate);
         hub.push(RoomEvent::Phase(RoomPhase::Connecting));
         let mut lan = match LanTransport::connect(config) {
             Ok(lan) => lan,
@@ -1514,7 +2377,7 @@ mod native {
                         lan.close();
                         Ok(())
                     }
-                    _ => Err(RoomError::InvalidCommand),
+                    other => policy.handle_preconnect(other, &hub),
                 };
                 let _ = envelope.reply.send(result);
                 if close {
@@ -1798,5 +2661,233 @@ mod tests {
         ] {
             assert!(RoomSession::connect_relay(url.into(), "https://game.example".into()).is_err());
         }
+    }
+
+    #[cfg(feature = "native-rooms")]
+    fn policy_config() -> RoomConfig {
+        RoomConfig {
+            origin: None,
+            mode: RoomMode::Rendezvous,
+            url: "ws://127.0.0.1:9/room".into(),
+            release: "grid-release".into(),
+            room: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".into(),
+            ticket: "123e4567-e89b-42d3-a456-426614174000".into(),
+            count: 2,
+            ice: IceConfig::lan(),
+            tls_roots: None,
+            encoding: Encoding::StrictProtobuf,
+        }
+    }
+
+    #[cfg(feature = "native-rooms")]
+    #[test]
+    fn legacy_constructors_still_validate_without_policy_args() {
+        assert!(RoomSession::create_internet(policy_config()).is_ok());
+        let mut session = RoomSession::create_internet(policy_config()).unwrap();
+        session.close();
+        assert!(RoomSession::connect_lan_with_policy(
+            LanConfig::peer_room("wss://10.0.0.8:4433/room", Vec::new()),
+            RoomPolicy::ServerOnly,
+            false,
+        )
+        .is_err());
+    }
+
+    #[cfg(feature = "native-rooms")]
+    #[test]
+    fn gated_policy_session_does_not_signal_before_permission() {
+        let mut session =
+            RoomSession::create_internet_with_policy(policy_config(), RoomPolicy::Auto).unwrap();
+        let events = session.subscribe();
+        let first = events
+            .recv_timeout(Duration::from_millis(400))
+            .expect("connecting phase");
+        assert!(matches!(first, RoomEvent::Phase(RoomPhase::Connecting)));
+        if let Some(event) = events.recv_timeout(Duration::from_millis(250)) {
+            panic!("signaling opened before permission: {event:?}");
+        }
+        assert_eq!(
+            session.policy_snapshot().signaling,
+            SignalingPermission::Unknown
+        );
+        session.close();
+    }
+
+    #[cfg(feature = "native-rooms")]
+    #[test]
+    fn invitation_constructors_fail_closed_and_keep_trust_separate() {
+        let invitation = RoomInvitation::new(
+            2,
+            "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+            "00000000-0000-0000-0000-000000000000",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        );
+        assert!(invitation.is_err());
+
+        let invitation = RoomInvitation::new(
+            2,
+            "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+            "123e4567-e89b-42d3-a456-426614174000",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        )
+        .unwrap();
+        let mut config = policy_config();
+        config.release = invitation.content_release.clone();
+        assert!(RoomSession::create_internet_from_invitation(
+            invitation.clone(),
+            config.clone(),
+            RoomPolicy::DirectOnly,
+        )
+        .is_ok());
+        let mut session = RoomSession::create_internet_from_invitation(
+            invitation,
+            config,
+            RoomPolicy::Auto,
+        )
+        .unwrap();
+        session.migrate_owner(1, 2, 7).unwrap();
+        let snap = session.policy_snapshot();
+        assert_eq!(snap.owner.seat, Some(1));
+        assert_eq!(snap.owner.generation, 2);
+        assert!(!snap.trust.ranked);
+        assert!(session.migrate_owner(0, 1, 8).is_err());
+        session.set_ranked(true).unwrap();
+        assert!(session.policy_snapshot().trust.ranked);
+        assert_eq!(session.policy_snapshot().route.kind, None);
+        session.close();
+    }
+
+    #[cfg(feature = "native-rooms")]
+    #[test]
+    fn lan_candidate_beats_wan_before_signaling_opens() {
+        let invitation = RoomInvitation::new(
+            2,
+            "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+            "123e4567-e89b-42d3-a456-426614174000",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        )
+        .unwrap()
+        .with_lan(
+            vec!["wss://10.0.0.8:4433/room".into()],
+            Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into()),
+        )
+        .unwrap();
+        let mut config = policy_config();
+        config.release = invitation.content_release.clone();
+        let mut session =
+            RoomSession::create_internet_from_invitation(invitation, config, RoomPolicy::Auto)
+                .unwrap();
+        session
+            .apply_policy_event(PolicyEvent::CandidateAvailable {
+                candidate: RouteCandidate::lan("wss://10.0.0.8:4433/room", "en0", true),
+                generation: 1,
+            })
+            .unwrap();
+        let snap = session.policy_snapshot();
+        assert_eq!(snap.route.kind, Some(CandidateKind::Lan));
+        assert!(!snap.trust.ranked);
+        session.close();
+    }
+
+    #[cfg(feature = "native-rooms")]
+    fn invitation_session(policy: RoomPolicy) -> RoomSession {
+        let invitation = RoomInvitation::new(
+            2,
+            "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+            "123e4567-e89b-42d3-a456-426614174000",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        )
+        .unwrap();
+        let mut config = policy_config();
+        config.release = invitation.content_release.clone();
+        RoomSession::create_internet_from_invitation(invitation, config, policy).unwrap()
+    }
+
+    #[cfg(feature = "native-rooms")]
+    #[test]
+    fn ranked_routing_fails_closed_without_anonymous_relay() {
+        let mut session = invitation_session(RoomPolicy::Auto);
+        session.set_ranked(true).unwrap();
+        let snap = session.policy_snapshot();
+        assert!(snap.trust.ranked);
+        assert_eq!(snap.route.kind, None);
+        assert_ne!(snap.route.kind, Some(CandidateKind::Relay));
+        assert_ne!(snap.route.kind, Some(CandidateKind::Lan));
+        assert_ne!(snap.route.kind, Some(CandidateKind::WanWebRtc));
+        let _ = session.apply_policy_event(PolicyEvent::CandidateAvailable {
+            candidate: RouteCandidate::relay("relay-b"),
+            generation: 1,
+        });
+        assert_ne!(
+            session.policy_snapshot().route.kind,
+            Some(CandidateKind::Relay)
+        );
+        let _ = session.apply_policy_event(PolicyEvent::CandidateAvailable {
+            candidate: RouteCandidate::arena("arena-a"),
+            generation: 1,
+        });
+        let snap = session.policy_snapshot();
+        assert_ne!(snap.route.kind, Some(CandidateKind::Relay));
+        if snap.route.kind.is_some() {
+            assert_eq!(snap.route.kind, Some(CandidateKind::Arena));
+        }
+        assert!(snap.trust.ranked);
+        assert!(!snap.trust.rewards);
+        session.close();
+    }
+
+    #[cfg(feature = "native-rooms")]
+    #[test]
+    fn incompatible_policy_and_errors_fail_closed() {
+        let mut session = invitation_session(RoomPolicy::Auto);
+        session
+            .apply_policy_event(PolicyEvent::MemberPolicy {
+                seat: 1,
+                policy: RoomPolicy::DirectOnly,
+                generation: 1,
+            })
+            .unwrap();
+        assert_eq!(
+            session.policy_snapshot().effective,
+            RoomPolicy::DirectOnly
+        );
+        assert!(session
+            .apply_policy_event(PolicyEvent::MemberPolicy {
+                seat: 0,
+                policy: RoomPolicy::ServerOnly,
+                generation: 1,
+            })
+            .is_err());
+        let snap = session.policy_snapshot();
+        assert_eq!(snap.route.kind, None);
+        assert_ne!(snap.effective, RoomPolicy::Auto);
+        assert_eq!(snap.signaling, SignalingPermission::Denied);
+        assert!(session.grant_signaling(0).is_err());
+        session.close();
+    }
+
+    #[cfg(feature = "native-rooms")]
+    #[test]
+    fn trust_and_authority_stay_separate_from_route_hints() {
+        let mut routed = invitation_session(RoomPolicy::Auto);
+        routed
+            .apply_policy_event(PolicyEvent::CandidateAvailable {
+                candidate: RouteCandidate::arena("arena-a"),
+                generation: 1,
+            })
+            .unwrap();
+        let snap = routed.policy_snapshot();
+        assert_eq!(snap.route.kind, Some(CandidateKind::Arena));
+        assert!(!snap.trust.ranked);
+        assert!(!snap.trust.rewards);
+        routed.close();
+
+        let mut trusted = invitation_session(RoomPolicy::Auto);
+        trusted.set_ranked(true).unwrap();
+        let snap = trusted.policy_snapshot();
+        assert!(snap.trust.ranked);
+        assert!(!snap.trust.rewards);
+        assert_eq!(snap.route.kind, None);
+        trusted.close();
     }
 }

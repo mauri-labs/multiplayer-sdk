@@ -216,6 +216,21 @@ mod tests {
 /// Pure 2–8 seat match sequencer. Native and wasm; no transport feature.
 pub mod room_sequencer;
 
+/// Feature-independent room routing policy. Native and web; no transport feature.
+pub mod room_policy;
+/// Core policy, negotiation, route/owner/trust, and prediction-horizon types.
+pub use room_policy::{
+    bounded_prediction_horizon, CandidateKind, OwnerState, PolicyDecision, PolicyError,
+    PolicyEvent, PredictionHorizon, RoomPolicy, RoomPolicyEngine, RouteCandidate, RouteState,
+    SignalingPermission, TrustState, WaitReason, MAX_FUTURE_TARGET_TICKS, MAX_HORIZON_TICKS,
+    MIN_HORIZON_TICKS,
+};
+
+/// Feature-independent neutral invitation fields. Native and web; no transport feature.
+pub mod room_invitation;
+/// Validated invitation payload and fail-closed invitation errors.
+pub use room_invitation::{InvitationError, RoomInvitation};
+
 #[cfg(feature = "native-rooms")]
 mod room_clock;
 #[cfg(feature = "native-rooms")]
@@ -236,3 +251,6 @@ mod room_arena;
 pub mod rooms;
 #[cfg(any(feature = "native-rooms", feature = "arena-protobuf"))]
 pub use rooms::{RoomCommand, RoomError, RoomEvent, RoomKind, RoomPhase, RoomSession};
+
+#[cfg(all(feature = "native-rooms", feature = "arena-protobuf"))]
+pub mod room_play;

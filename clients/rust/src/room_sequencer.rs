@@ -4,7 +4,15 @@
 //! room inputs (`applyInput` / `publish`) and `peerClock`. Callers deliver
 //! ready, input, election, and 60 Hz deadlines. There is no transport, socket,
 //! WebView, or product physics. Idle sequencers report no tick deadline.
+//!
+//! Prediction lead is the shared room-policy horizon: latency, jitter, and
+//! tick period only. Game state is never an input. After an elected-owner
+//! transition, packets from the previous generation fail closed with
+//! [`SeqError::InvalidGeneration`].
 
+use crate::room_policy::{
+    bounded_prediction_horizon, PolicyError, PredictionHorizon, MAX_FUTURE_TARGET_TICKS,
+};
 use std::collections::BTreeMap;
 
 /// Minimum seats (`MIN_COUNT` in `peer-room.js`).
@@ -29,6 +37,8 @@ pub const MAX_SEQ: u64 = 9_007_199_254_740_991;
 pub const MAX_VERSION: u32 = 0x7fff_ffff;
 /// Controls per seat in the ordered axes vector.
 pub const AXES_PER_SEAT: usize = 4;
+/// Whole-millisecond 60 Hz period used by the default prediction horizon.
+pub const TICK_PERIOD_MS: u32 = (NS_PER_SEC / HZ as u128 / 1_000_000) as u32;
 
 const STEER_MIN: i32 = -1000;
 const STEER_MAX: i32 = 1000;
@@ -168,6 +178,41 @@ pub fn valid_checkpoint(checkpoint: &Checkpoint, count: u8) -> bool {
             || valid_axes(&checkpoint.axes, count))
 }
 
+/// Nominal tick period in whole milliseconds. Zero is never returned.
+pub fn default_tick_period_ms() -> u32 {
+    if TICK_PERIOD_MS == 0 {
+        1
+    } else {
+        TICK_PERIOD_MS
+    }
+}
+
+fn horizon_error(err: PolicyError) -> SeqError {
+    match err {
+        PolicyError::InvalidTickPeriod => SeqError::InvalidInput,
+        PolicyError::InvalidGeneration | PolicyError::StaleGeneration => {
+            SeqError::InvalidGeneration
+        }
+        _ => SeqError::InvalidInput,
+    }
+}
+
+/// Bounded horizon from delay and tick period. No game types.
+pub fn prediction_horizon_from_delay(
+    latency_ms: u32,
+    jitter_ms: u32,
+    tick_period_ms: u32,
+) -> Result<PredictionHorizon, SeqError> {
+    bounded_prediction_horizon(latency_ms, jitter_ms, tick_period_ms).map_err(horizon_error)
+}
+
+fn default_horizon() -> PredictionHorizon {
+    prediction_horizon_from_delay(0, 0, default_tick_period_ms()).unwrap_or(PredictionHorizon {
+        ticks: 1,
+        max_future_target: MAX_FUTURE_TARGET_TICKS,
+    })
+}
+
 fn due_ns(epoch_ns: u128, clock_tick: u64) -> u128 {
     epoch_ns.saturating_add(((clock_tick as u128) + 1).saturating_mul(NS_PER_SEC) / HZ as u128)
 }
@@ -271,6 +316,10 @@ pub struct MatchSequencer {
     seqs: Vec<u64>,
     history: BTreeMap<u64, Vec<i32>>,
     clock: TickClock,
+    latency_ms: u32,
+    jitter_ms: u32,
+    tick_period_ms: u32,
+    horizon: PredictionHorizon,
 }
 
 impl MatchSequencer {
@@ -308,6 +357,10 @@ impl MatchSequencer {
             seqs: vec![0; n],
             history: BTreeMap::new(),
             clock: TickClock::idle(),
+            latency_ms: 0,
+            jitter_ms: 0,
+            tick_period_ms: default_tick_period_ms(),
+            horizon: default_horizon(),
         })
     }
 
@@ -358,6 +411,64 @@ impl MatchSequencer {
 
     pub fn history_len(&self) -> usize {
         self.history.len()
+    }
+
+    pub fn latency_ms(&self) -> u32 {
+        self.latency_ms
+    }
+
+    pub fn jitter_ms(&self) -> u32 {
+        self.jitter_ms
+    }
+
+    pub fn tick_period_ms(&self) -> u32 {
+        self.tick_period_ms
+    }
+
+    /// Current bounded prediction horizon. Game state is not consulted.
+    pub fn prediction_horizon(&self) -> PredictionHorizon {
+        self.horizon
+    }
+
+    /// Speculative lead tick, capped at the match length.
+    pub fn predicted_tick(&self) -> u64 {
+        self.tick
+            .saturating_add(u64::from(self.horizon.ticks))
+            .min(MAX_TICK)
+    }
+
+    /// Recompute the horizon from one-way delay, jitter, and tick period.
+    pub fn set_prediction_delay(
+        &mut self,
+        latency_ms: u32,
+        jitter_ms: u32,
+        tick_period_ms: u32,
+    ) -> Result<PredictionHorizon, SeqError> {
+        let horizon = prediction_horizon_from_delay(latency_ms, jitter_ms, tick_period_ms)?;
+        self.latency_ms = latency_ms;
+        self.jitter_ms = jitter_ms;
+        self.tick_period_ms = tick_period_ms;
+        self.horizon = horizon;
+        Ok(horizon)
+    }
+
+    /// Fence a generation-stamped target tick against the future-target cap.
+    pub fn accept_target_tick(&self, generation: u64, target_tick: u64) -> Result<u64, SeqError> {
+        self.check_live()?;
+        self.check_generation(generation)?;
+        if !self.started {
+            return Err(SeqError::NotActive);
+        }
+        if target_tick == 0 || target_tick > MAX_TICK {
+            return Err(SeqError::InvalidState);
+        }
+        let limit = self
+            .tick
+            .saturating_add(u64::from(self.horizon.max_future_target));
+        if target_tick > limit {
+            return Err(SeqError::InvalidState);
+        }
+        Ok(target_tick)
     }
 
     /// Next 60 Hz deadline in caller nanoseconds. `None` while idle.
@@ -500,6 +611,7 @@ impl MatchSequencer {
         self.seqs.fill(0);
         self.ready = full_mask(self.count);
         self.started = true;
+        // Delay estimate stays; speculative writer state is the checkpoint.
         if self.is_owner() && self.tick < MAX_TICK {
             self.clock.resume(now_ns);
         }
@@ -1051,5 +1163,178 @@ mod tests {
         assert_eq!(clock.generation(), 2);
         assert_eq!(clock.tick(), 9);
         assert_eq!(clock.next_tick_deadline(), None);
+        assert_eq!(
+            clock.controls(0, 1, 1, 0).unwrap_err(),
+            SeqError::InvalidGeneration
+        );
+        assert_eq!(clock.lead(9, 1).unwrap_err(), SeqError::InvalidGeneration);
+    }
+
+    #[test]
+    fn horizon_uses_latency_jitter_and_tick_period_only() {
+        let mut seq = MatchSequencer::new(2, 1).unwrap();
+        assert_eq!(seq.tick_period_ms(), default_tick_period_ms());
+        assert_eq!(seq.prediction_horizon().ticks, 1);
+        assert_eq!(
+            seq.prediction_horizon().max_future_target,
+            MAX_FUTURE_TARGET_TICKS
+        );
+        let idle = prediction_horizon_from_delay(0, 0, 16).unwrap();
+        assert_eq!(idle.ticks, 1);
+        let mid = seq.set_prediction_delay(50, 10, 16).unwrap();
+        assert_eq!(mid.ticks, 4);
+        assert_eq!(seq.prediction_horizon(), mid);
+        assert_eq!(seq.latency_ms(), 50);
+        assert_eq!(seq.jitter_ms(), 10);
+        let capped = seq.set_prediction_delay(1_000, 1_000, 16).unwrap();
+        assert_eq!(capped.ticks, 16);
+        assert_eq!(
+            seq.set_prediction_delay(10, 0, 0).unwrap_err(),
+            SeqError::InvalidInput
+        );
+        assert_eq!(seq.prediction_horizon().ticks, 16);
+        assert_eq!(
+            prediction_horizon_from_delay(10, 0, 0).unwrap_err(),
+            SeqError::InvalidInput
+        );
+    }
+
+    #[test]
+    fn two_seat_owner_migration_fences_old_generation_packets() {
+        let mut host = MatchSequencer::with_local(2, 1, 0, 0).unwrap();
+        let mut guest = MatchSequencer::with_local(2, 1, 1, 0).unwrap();
+        ready_all(&mut host, 0);
+        ready_all(&mut guest, 0);
+        host.set_prediction_delay(50, 10, 16).unwrap();
+        guest.set_prediction_delay(50, 10, 16).unwrap();
+        input(&mut host, 0, 1, GO);
+        input(
+            &mut host,
+            1,
+            1,
+            Controls {
+                steer: -4,
+                gas: 8,
+                brake: 0,
+                hand: 0,
+            },
+        );
+        input(&mut guest, 0, 1, GO);
+        input(
+            &mut guest,
+            1,
+            1,
+            Controls {
+                steer: -4,
+                gas: 8,
+                brake: 0,
+                hand: 0,
+            },
+        );
+        let first = host.on_deadline(at_tick(1)).unwrap();
+        assert_eq!(first.len(), 1);
+        guest.accept_state(&first[0]).unwrap();
+        let second = host.on_deadline(at_tick(2)).unwrap();
+        guest.accept_state(&second[0]).unwrap();
+        assert_eq!(host.tick(), 2);
+        assert_eq!(guest.tick(), 2);
+        assert_eq!(host.predicted_tick(), 6);
+        assert_eq!(host.accept_target_tick(1, 26).unwrap(), 26);
+        assert_eq!(
+            host.accept_target_tick(1, 27).unwrap_err(),
+            SeqError::InvalidState
+        );
+
+        let checkpoint = Checkpoint {
+            generation: 2,
+            owner: 1,
+            tick: host.tick(),
+            axes: host.axes().to_vec(),
+        };
+        assert!(valid_checkpoint(&checkpoint, 2));
+        host.elect(1, 2, &checkpoint, at_tick(2)).unwrap();
+        guest.elect(1, 2, &checkpoint, at_tick(2)).unwrap();
+
+        assert_eq!(host.generation(), 2);
+        assert_eq!(guest.generation(), 2);
+        assert_eq!(host.owner(), 1);
+        assert_eq!(guest.owner(), 1);
+        assert!(!host.is_owner());
+        assert!(guest.is_owner());
+        assert_eq!(host.next_tick_deadline(), None);
+        assert!(guest.next_tick_deadline().is_some());
+        assert_eq!(host.tick(), 2);
+        assert_eq!(guest.tick(), 2);
+        assert_eq!(host.axes(), checkpoint.axes.as_slice());
+        assert_eq!(guest.axes(), checkpoint.axes.as_slice());
+        assert_eq!(host.input_seq(0).unwrap(), 0);
+        assert_eq!(guest.input_seq(1).unwrap(), 0);
+        assert_eq!(host.prediction_horizon().ticks, 4);
+        assert_eq!(guest.prediction_horizon().ticks, 4);
+
+        assert_eq!(
+            host.ready(0, 1, at_tick(2)).unwrap_err(),
+            SeqError::InvalidGeneration
+        );
+        assert_eq!(
+            guest.ready(1, 1, at_tick(2)).unwrap_err(),
+            SeqError::InvalidGeneration
+        );
+        assert_eq!(
+            host.input(InputCall {
+                generation: 1,
+                seat: 0,
+                seq: 1,
+                controls: GO,
+            })
+            .unwrap_err(),
+            SeqError::InvalidGeneration
+        );
+        assert_eq!(
+            guest.input(InputCall {
+                generation: 1,
+                seat: 1,
+                seq: 1,
+                controls: GO,
+            })
+            .unwrap_err(),
+            SeqError::InvalidGeneration
+        );
+        let stale = StateStep {
+            generation: 1,
+            tick: 3,
+            seq: 3,
+            axes: checkpoint.axes.clone(),
+        };
+        assert_eq!(
+            host.accept_state(&stale).unwrap_err(),
+            SeqError::InvalidGeneration
+        );
+        assert_eq!(
+            guest.accept_state(&stale).unwrap_err(),
+            SeqError::InvalidGeneration
+        );
+        assert_eq!(
+            host.accept_target_tick(1, 3).unwrap_err(),
+            SeqError::InvalidGeneration
+        );
+        assert_eq!(
+            guest.accept_target_tick(1, 3).unwrap_err(),
+            SeqError::InvalidGeneration
+        );
+        assert_eq!(host.accept_target_tick(2, 6).unwrap(), 6);
+
+        input(&mut guest, 1, 1, GO);
+        input(&mut host, 1, 1, GO);
+        let migrated = guest.on_deadline(at_tick(3)).unwrap();
+        assert_eq!(migrated.len(), 1);
+        assert_eq!(migrated[0].generation, 2);
+        assert_eq!(migrated[0].tick, 3);
+        assert_eq!(&migrated[0].axes[4..], &[10, 20, 0, 0]);
+        host.accept_state(&migrated[0]).unwrap();
+        assert_eq!(host.tick(), 3);
+        assert_eq!(guest.tick(), 3);
+        assert!(guest.on_deadline(at_tick(3)).unwrap().is_empty());
+        assert!(host.on_deadline(at_tick(4)).unwrap().is_empty());
     }
 }

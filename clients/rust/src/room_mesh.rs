@@ -10,6 +10,12 @@
 //! - [`sdk/browser/grid-survival.js`] `vote:<mask>:<report>`
 //! - [`sdk/browser/grid-election.js`] deterministic [`elect_grid`]
 //!
+//! [`RoomPolicy`] gates every route transition. [`RoomPolicy::DirectOnly`]
+//! never falls back to a WSS relay and fails closed. [`RoomPolicy::ServerOnly`]
+//! stays on the relay or server path. [`RoomPolicy::Auto`] allows
+//! direct-then-relay unless a member overrides the room. Two-seat owner
+//! migration advances generation and rejects stale events and failed routes.
+//!
 //! Callers own sockets. Deadlines come from [`room_clock::RoomClock`]; idle
 //! sessions report no wakeup. Native links use the proven `webrtc` crate —
 //! never a browser process, WebView, or JS runtime. Native WebRTC events
@@ -21,6 +27,7 @@ use crate::room_clock::{
     Clock, Deadline, MonoInstant, RoomClock, SystemClock, TimerKind, LIVENESS_TIMEOUT,
     MESH_TIMEOUT, OWNER_LIVENESS,
 };
+use crate::room_policy::{negotiate_member_policies, PolicyError, RoomPolicy};
 use crate::room_transport;
 use crate::room_transport::{
     validate_ice_config, validate_seat_count, BoundedQueue, IceConfig, RouteKind, TransportError,
@@ -263,6 +270,10 @@ pub enum MeshError {
     DivergentHistory,
     DivergentDigest,
     Clock,
+    Policy(PolicyError),
+    StaleGeneration,
+    StaleRoute,
+    SignalingBeforePermission,
 }
 
 impl fmt::Display for MeshError {
@@ -299,8 +310,22 @@ impl fmt::Display for MeshError {
             Self::DivergentHistory => "divergent history",
             Self::DivergentDigest => "divergent digest",
             Self::Clock => "clock error",
+            Self::Policy(err) => return write!(f, "{err}"),
+            Self::StaleGeneration => "stale generation",
+            Self::StaleRoute => "stale route",
+            Self::SignalingBeforePermission => "signaling before permission",
         })
     }
+}
+
+impl From<PolicyError> for MeshError {
+    fn from(value: PolicyError) -> Self {
+        Self::Policy(value)
+    }
+}
+
+fn effective_mesh_policy(members: &[RoomPolicy]) -> Result<RoomPolicy, MeshError> {
+    negotiate_member_policies(members).map_err(MeshError::from)
 }
 
 impl std::error::Error for MeshError {}
@@ -872,6 +897,9 @@ pub struct PeerLink {
     initiator: bool,
     ice: IceConfig,
     relay_only: bool,
+    policy: RoomPolicy,
+    generation: u64,
+    signaling_allowed: bool,
     driver: LinkDriver,
     started: bool,
     closed: bool,
@@ -905,6 +933,9 @@ impl PeerLink {
             initiator,
             ice,
             relay_only,
+            policy: RoomPolicy::Auto,
+            generation: 1,
+            signaling_allowed: true,
             driver,
             started: false,
             closed: false,
@@ -931,6 +962,58 @@ impl PeerLink {
             #[cfg(feature = "native-rooms")]
             native: None,
         }
+    }
+
+    pub fn policy(&self) -> RoomPolicy {
+        self.policy
+    }
+
+    /// Apply a validated room policy. Existing constructors stay Auto-compatible.
+    pub fn set_policy(&mut self, policy: RoomPolicy) {
+        self.policy = policy;
+        if policy == RoomPolicy::ServerOnly {
+            self.relay_only = true;
+        }
+        if policy == RoomPolicy::DirectOnly {
+            self.relay_only = false;
+        }
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Advance or reject a host-generation stamp. Older stamps fail closed.
+    pub fn set_generation(&mut self, generation: u64) -> Result<(), MeshError> {
+        if generation == 0 {
+            return Err(MeshError::StaleGeneration);
+        }
+        if generation < self.generation {
+            return Err(MeshError::StaleGeneration);
+        }
+        self.generation = generation;
+        Ok(())
+    }
+
+    /// Gate SDP/ICE until the caller grants signaling permission.
+    pub fn set_signaling_allowed(&mut self, allowed: bool) {
+        self.signaling_allowed = allowed;
+    }
+
+    pub fn signaling_allowed(&self) -> bool {
+        self.signaling_allowed
+    }
+
+    fn ice_relay_only(&self) -> bool {
+        self.relay_only || self.policy == RoomPolicy::ServerOnly
+    }
+
+    fn reject_direct_ice(&self) -> bool {
+        self.ice_relay_only()
+    }
+
+    fn reject_relay_ice(&self) -> bool {
+        self.policy == RoomPolicy::DirectOnly
     }
 
     pub fn role(&self) -> Role {
@@ -1062,7 +1145,10 @@ impl PeerLink {
                     return Ok(());
                 }
                 if let LinkSignal::Candidate(Some(candidate)) = &signal {
-                    if self.relay_only && !is_relay_candidate(&candidate.candidate) {
+                    if self.reject_direct_ice() && !is_relay_candidate(&candidate.candidate) {
+                        return Ok(());
+                    }
+                    if self.reject_relay_ice() && is_relay_candidate(&candidate.candidate) {
                         return Ok(());
                     }
                 }
@@ -1190,10 +1276,13 @@ impl PeerLink {
         if !candidate_fits(candidate) {
             return false;
         }
-        if !self.relay_only {
+        if candidate.candidate.is_empty() {
             return true;
         }
-        if candidate.candidate.is_empty() {
+        if self.reject_relay_ice() && is_relay_candidate(&candidate.candidate) {
+            return false;
+        }
+        if !self.reject_direct_ice() {
             return true;
         }
         is_relay_candidate(&candidate.candidate)
@@ -1256,7 +1345,16 @@ impl PeerLink {
         if !self.allowed() {
             return Err(MeshError::Unauthorized);
         }
-        if self.relay_only && !has_turn(&self.ice) {
+        if !self.signaling_allowed {
+            return Err(MeshError::SignalingBeforePermission);
+        }
+        if self.policy == RoomPolicy::DirectOnly && self.relay_only {
+            return Err(MeshError::InvalidRelayPolicy);
+        }
+        if !self.policy.allows_direct() && !self.ice_relay_only() {
+            return Err(MeshError::InvalidRelayPolicy);
+        }
+        if self.ice_relay_only() && !has_turn(&self.ice) {
             return Err(MeshError::RelayRequired);
         }
         match self.driver {
@@ -1273,7 +1371,7 @@ impl PeerLink {
         }
         self.started = true;
         self.grid_codec = grid_codec;
-        let mut offer_sdp = local_sdp("offer", self.relay_only);
+        let mut offer_sdp = local_sdp("offer", self.ice_relay_only());
         if let LinkDriver::Native = self.driver {
             offer_sdp = native_start_link(self, grid_codec)?;
         }
@@ -1283,7 +1381,7 @@ impl PeerLink {
             let offer = SessionDesc {
                 kind: "offer".into(),
                 sdp: if offer_sdp.is_empty() {
-                    local_sdp("offer", self.relay_only)
+                    local_sdp("offer", self.ice_relay_only())
                 } else {
                     offer_sdp
                 },
@@ -1294,6 +1392,19 @@ impl PeerLink {
         Ok(())
     }
 
+    /// Queue an inbound signal for `generation`. Stale generations fail closed.
+    pub fn receive_text_at(
+        &mut self,
+        text: &str,
+        grid_codec: bool,
+        generation: u64,
+    ) -> Result<(), MeshError> {
+        if generation != 0 && generation != self.generation {
+            return Err(MeshError::StaleGeneration);
+        }
+        self.receive_text(text, grid_codec)
+    }
+
     /// Queue an inbound signal. Overflow at 64 fails closed.
     pub fn receive_text(&mut self, text: &str, grid_codec: bool) -> Result<(), MeshError> {
         if self.closed {
@@ -1301,6 +1412,9 @@ impl PeerLink {
         }
         if !self.started {
             return Err(MeshError::NotStarted);
+        }
+        if !self.signaling_allowed {
+            return Err(MeshError::SignalingBeforePermission);
         }
         if self.pending_signals >= MAX_PENDING_SIGNALS {
             self.finish();
@@ -1335,7 +1449,7 @@ impl PeerLink {
                     }
                     let mut answer = SessionDesc {
                         kind: "answer".into(),
-                        sdp: local_sdp("answer", self.relay_only),
+                        sdp: local_sdp("answer", self.ice_relay_only()),
                     };
                     self.bind_channel(CHANNEL_RELIABLE, ChannelReliability::reliable())?;
                     self.bind_channel(CHANNEL_LATEST, ChannelReliability::latest())?;
@@ -1392,6 +1506,14 @@ impl PeerLink {
         });
         self.note_work();
         Ok(())
+    }
+
+    /// Send a frame only when `generation` matches this link.
+    pub fn send_at(&mut self, bytes: &[u8], latest: bool, generation: u64) -> bool {
+        if generation != 0 && generation != self.generation {
+            return false;
+        }
+        self.send(bytes, latest)
     }
 
     /// Send a frame on reliable (`latest=false`) or latest (`latest=true`).
@@ -1487,7 +1609,7 @@ fn native_start_link(link: &mut PeerLink, _grid_codec: bool) -> Result<String, M
         let session = native_webrtc::NativeSession::start(
             link.initiator,
             &link.ice,
-            link.relay_only,
+            link.ice_relay_only(),
             Some(&link.event_wait),
         )?;
         session.attach_wait(&link.event_wait);
@@ -1502,7 +1624,7 @@ fn native_start_link(link: &mut PeerLink, _grid_codec: bool) -> Result<String, M
     }
 }
 
-/// Two-seat session: direct DataChannel attempt, then existing WSS relay.
+/// Two-seat session: policy-gated direct attempt, optional WSS relay, owner migration.
 pub struct TwoSeatLink<C: Clock> {
     creator: bool,
     clock: RoomClock<C>,
@@ -1515,6 +1637,13 @@ pub struct TwoSeatLink<C: Clock> {
     admission_open: bool,
     events: Vec<MeshEvent>,
     commands: Vec<MeshCommand>,
+    policy: RoomPolicy,
+    members: [RoomPolicy; 2],
+    owner: u8,
+    generation: u64,
+    tick: u64,
+    route_generation: u64,
+    failed_routes: u8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1549,7 +1678,51 @@ impl<C: Clock> TwoSeatLink<C> {
             admission_open: true,
             events: Vec::new(),
             commands: Vec::new(),
+            policy: RoomPolicy::Auto,
+            members: [RoomPolicy::Auto, RoomPolicy::Auto],
+            owner: 0,
+            generation: 0,
+            tick: 0,
+            route_generation: 0,
+            failed_routes: 0,
         }
+    }
+
+    pub fn policy(&self) -> RoomPolicy {
+        self.effective_policy().unwrap_or(self.policy)
+    }
+
+    pub fn set_policy(&mut self, policy: RoomPolicy) {
+        self.policy = policy;
+        let seat = if self.creator { 0 } else { 1 };
+        self.members[seat as usize] = policy;
+        self.link.set_policy(self.effective_policy().unwrap_or(policy));
+    }
+
+    pub fn set_member_policy(&mut self, seat: u8, policy: RoomPolicy) -> Result<(), MeshError> {
+        if seat > 1 {
+            return Err(MeshError::InvalidSeat);
+        }
+        self.members[seat as usize] = policy;
+        let effective = self.effective_policy()?;
+        self.link.set_policy(effective);
+        Ok(())
+    }
+
+    fn effective_policy(&self) -> Result<RoomPolicy, MeshError> {
+        effective_mesh_policy(&self.members)
+    }
+
+    pub fn owner(&self) -> u8 {
+        self.owner
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn route_generation(&self) -> u64 {
+        self.route_generation
     }
 
     pub fn phase(&self) -> TwoSeatPhase {
@@ -1648,14 +1821,33 @@ impl<C: Clock> TwoSeatLink<C> {
 
     /// Send a direct DataChannel frame after the two-seat route commits.
     pub fn send(&mut self, bytes: &[u8], latest: bool) -> bool {
+        self.send_at(bytes, latest, self.generation)
+    }
+
+    pub fn send_at(&mut self, bytes: &[u8], latest: bool, generation: u64) -> bool {
         let _ = self.pump();
+        if generation != 0 && generation != self.generation {
+            return false;
+        }
+        if self.failed_routes & 1 != 0 {
+            return false;
+        }
         self.phase == TwoSeatPhase::Direct && self.link.send(bytes, latest)
     }
 
-    /// Begin the direct attempt. Creator arms the 6.5 s fallback.
+    /// Begin the policy-selected route. Creator arms the 6.5 s deadline on Auto.
     pub fn start(&mut self) -> Result<(), MeshError> {
         if self.phase != TwoSeatPhase::Idle {
             return Err(MeshError::AlreadyStarted);
+        }
+        let effective = self.effective_policy()?;
+        self.generation = 1;
+        self.route_generation = 1;
+        self.owner = 0;
+        self.link.set_policy(effective);
+        self.link.set_generation(self.generation)?;
+        if effective == RoomPolicy::ServerOnly {
+            return self.commit_server_path();
         }
         self.phase = TwoSeatPhase::Negotiating;
         match self.link.start(false) {
@@ -1682,8 +1874,18 @@ impl<C: Clock> TwoSeatLink<C> {
     }
 
     pub fn receive_signal(&mut self, text: &str) -> Result<(), MeshError> {
+        self.receive_signal_at(text, self.generation)
+    }
+
+    pub fn receive_signal_at(&mut self, text: &str, generation: u64) -> Result<(), MeshError> {
         if self.phase == TwoSeatPhase::Closed {
             return Err(MeshError::Closed);
+        }
+        if generation != 0 && self.generation != 0 && generation != self.generation {
+            return Err(MeshError::StaleGeneration);
+        }
+        if let Some((seat, host_generation, tick)) = parse_host_signal(text) {
+            return self.accept_host_event(seat, host_generation, tick);
         }
         if self.phase != TwoSeatPhase::Negotiating {
             return Ok(());
@@ -1741,10 +1943,23 @@ impl<C: Clock> TwoSeatLink<C> {
     }
 
     pub fn on_rtc_failed(&mut self) -> Result<(), MeshError> {
+        self.note_route_failed(self.route_generation)
+    }
+
+    /// Reject a failed route. DirectOnly fails closed; Auto may fall back.
+    pub fn note_route_failed(&mut self, route_generation: u64) -> Result<(), MeshError> {
+        if route_generation != 0 && route_generation != self.route_generation {
+            return Err(MeshError::StaleRoute);
+        }
+        self.failed_routes |= 1;
         if self.phase == TwoSeatPhase::Direct {
             return self.finish();
         }
         if self.phase == TwoSeatPhase::Negotiating {
+            let effective = self.effective_policy()?;
+            if !effective.may_send_relay_or_server() {
+                return self.fail_closed_direct();
+            }
             if self.creator {
                 return self.fallback_relay();
             }
@@ -1773,12 +1988,21 @@ impl<C: Clock> TwoSeatLink<C> {
         if deadline.kind == TimerKind::Custom(TIMER_DIRECT_FALLBACK) {
             self.fallback = None;
             if self.phase == TwoSeatPhase::Negotiating && self.creator {
-                return self.fallback_relay();
+                return self.note_route_failed(self.route_generation);
             }
         }
         if deadline.kind == TimerKind::Liveness && self.phase == TwoSeatPhase::Direct {
             self.events.push(MeshEvent::Dropped { seat: 1 });
             return self.finish();
+        }
+        if deadline.kind == TimerKind::OwnerLiveness
+            && self.phase == TwoSeatPhase::Direct
+            && self.local_seat() != self.owner
+        {
+            let lost = self.owner;
+            self.events.push(MeshEvent::Dropped { seat: lost });
+            let next = self.generation.saturating_add(1);
+            return self.migrate_owner(self.local_seat(), next, self.tick);
         }
         Ok(())
     }
@@ -1797,9 +2021,50 @@ impl<C: Clock> TwoSeatLink<C> {
         }
         self.admission_open = false;
         self.commands.push(MeshCommand::CloseAdmission);
+        self.failed_routes = 0;
         self.events.push(MeshEvent::Route(RouteKind::Direct));
         self.events.push(MeshEvent::AdmissionDropped);
+        self.events.push(MeshEvent::Host {
+            seat: self.owner,
+            generation: self.generation,
+            tick: self.tick,
+        });
         self.clock.attach_peer().map_err(|_| MeshError::Clock)?;
+        if self.local_seat() != self.owner {
+            self.clock
+                .arm_owner_liveness()
+                .map_err(|_| MeshError::Clock)?;
+        }
+        self.note_work();
+        Ok(())
+    }
+
+    fn local_seat(&self) -> u8 {
+        if self.creator {
+            0
+        } else {
+            1
+        }
+    }
+
+    fn commit_server_path(&mut self) -> Result<(), MeshError> {
+        self.cancel_fallback();
+        self.link.close();
+        self.phase = TwoSeatPhase::Relay;
+        self.admission_open = true;
+        self.failed_routes = 0;
+        if self.creator {
+            self.commands.push(MeshCommand::SendSignal {
+                seat: 1,
+                text: "relay".into(),
+            });
+        }
+        self.events.push(MeshEvent::Route(RouteKind::Relay));
+        self.events.push(MeshEvent::Host {
+            seat: self.owner,
+            generation: self.generation,
+            tick: self.tick,
+        });
         self.note_work();
         Ok(())
     }
@@ -1813,10 +2078,16 @@ impl<C: Clock> TwoSeatLink<C> {
                 return Ok(());
             }
         }
+        let effective = self.effective_policy()?;
+        if !effective.may_send_relay_or_server() {
+            return self.fail_closed_direct();
+        }
         self.cancel_fallback();
         self.link.close();
         self.phase = TwoSeatPhase::Relay;
         self.admission_open = true;
+        self.route_generation = self.route_generation.saturating_add(1);
+        self.failed_routes = 0;
         if self.creator {
             self.commands.push(MeshCommand::SendSignal {
                 seat: 1,
@@ -1826,6 +2097,71 @@ impl<C: Clock> TwoSeatLink<C> {
         self.events.push(MeshEvent::Route(RouteKind::Relay));
         self.note_work();
         Ok(())
+    }
+
+    fn fail_closed_direct(&mut self) -> Result<(), MeshError> {
+        self.cancel_fallback();
+        self.events
+            .push(MeshEvent::Failed(MeshError::InvalidRelayPolicy));
+        let _ = self.finish();
+        Err(MeshError::InvalidRelayPolicy)
+    }
+
+    /// Two-seat owner migration. Older generations fail closed.
+    pub fn migrate_owner(&mut self, seat: u8, generation: u64, tick: u64) -> Result<(), MeshError> {
+        if seat > 1 {
+            return Err(MeshError::InvalidSeat);
+        }
+        if generation == 0 {
+            return Err(MeshError::StaleGeneration);
+        }
+        if self.generation != 0 && generation <= self.generation {
+            return Err(MeshError::StaleGeneration);
+        }
+        if self.phase != TwoSeatPhase::Direct && self.phase != TwoSeatPhase::Relay {
+            return Err(MeshError::NotStarted);
+        }
+        self.clock.cancel_kind(TimerKind::OwnerLiveness);
+        self.owner = seat;
+        self.generation = generation;
+        self.tick = tick;
+        self.link.set_generation(generation)?;
+        if self.local_seat() != self.owner {
+            self.clock
+                .arm_owner_liveness()
+                .map_err(|_| MeshError::Clock)?;
+        }
+        self.events.push(MeshEvent::Host {
+            seat: self.owner,
+            generation: self.generation,
+            tick: self.tick,
+        });
+        self.note_work();
+        Ok(())
+    }
+
+    pub fn accept_host_event(
+        &mut self,
+        seat: u8,
+        generation: u64,
+        tick: u64,
+    ) -> Result<(), MeshError> {
+        if generation < self.generation {
+            return Err(MeshError::StaleGeneration);
+        }
+        if generation == self.generation {
+            if seat != self.owner {
+                return Err(MeshError::StaleGeneration);
+            }
+            self.tick = tick;
+            return Ok(());
+        }
+        self.migrate_owner(seat, generation, tick)
+    }
+
+    pub fn apply_election(&mut self, result: &ElectionResult) -> Result<(), MeshError> {
+        let next = self.generation.saturating_add(1).max(1);
+        self.migrate_owner(result.owner, next, result.tick)
     }
 
     fn cancel_fallback(&mut self) {
@@ -1842,6 +2178,7 @@ impl<C: Clock> TwoSeatLink<C> {
         }
         self.phase = TwoSeatPhase::Closed;
         self.cancel_fallback();
+        self.clock.cancel_kind(TimerKind::OwnerLiveness);
         self.clock.detach_peer();
         self.link.close();
         self.commands.push(MeshCommand::CloseLink);
@@ -1855,10 +2192,27 @@ impl<C: Clock> TwoSeatLink<C> {
     }
 
     pub fn note_peer_activity(&mut self) -> Result<(), MeshError> {
+        if self.phase == TwoSeatPhase::Direct && self.local_seat() != self.owner {
+            self.clock
+                .arm_owner_liveness()
+                .map_err(|_| MeshError::Clock)?;
+        }
         self.clock
             .note_peer_activity()
             .map_err(|_| MeshError::Clock)
     }
+}
+
+fn parse_host_signal(text: &str) -> Option<(u8, u64, u64)> {
+    let rest = text.strip_prefix("host:")?;
+    let mut parts = rest.split(':');
+    let seat = parts.next()?.parse().ok()?;
+    let generation = parts.next()?.parse().ok()?;
+    let tick = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((seat, generation, tick))
 }
 
 /// 3–8 seat relay-then-standalone-grid mesh.
@@ -1881,6 +2235,10 @@ pub struct GridMesh<C: Clock> {
     commands: Vec<MeshCommand>,
     generation: u64,
     tick: u64,
+    policy: RoomPolicy,
+    members: Vec<RoomPolicy>,
+    route_generation: u64,
+    failed_route: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1937,7 +2295,50 @@ impl<C: Clock> GridMesh<C> {
             commands: Vec::new(),
             generation: 0,
             tick: 0,
+            policy: RoomPolicy::Auto,
+            members: vec![RoomPolicy::Auto; count as usize],
+            route_generation: 0,
+            failed_route: false,
         })
+    }
+
+    pub fn policy(&self) -> RoomPolicy {
+        self.effective_policy().unwrap_or(self.policy)
+    }
+
+    pub fn set_policy(&mut self, policy: RoomPolicy) {
+        self.policy = policy;
+        if let Some(slot) = self.members.get_mut(self.seat as usize) {
+            *slot = policy;
+        }
+        let effective = self.effective_policy().unwrap_or(policy);
+        for link in self.edges.values_mut() {
+            link.set_policy(effective);
+        }
+    }
+
+    pub fn set_member_policy(&mut self, seat: u8, policy: RoomPolicy) -> Result<(), MeshError> {
+        if seat >= self.count {
+            return Err(MeshError::InvalidSeat);
+        }
+        self.members[seat as usize] = policy;
+        let effective = self.effective_policy()?;
+        for link in self.edges.values_mut() {
+            link.set_policy(effective);
+        }
+        Ok(())
+    }
+
+    fn effective_policy(&self) -> Result<RoomPolicy, MeshError> {
+        effective_mesh_policy(&self.members)
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn route_generation(&self) -> u64 {
+        self.route_generation
     }
 
     pub fn phase(&self) -> GridPhase {
@@ -2065,8 +2466,15 @@ impl<C: Clock> GridMesh<C> {
     /// Send a mesh-edge frame. Reliable frames stay within the 12 KiB grid cap
     /// used by `grid-star.js` when the standalone mesh is live.
     pub fn send(&mut self, seat: u8, bytes: &[u8], latest: bool) -> bool {
+        self.send_at(seat, bytes, latest, self.generation)
+    }
+
+    pub fn send_at(&mut self, seat: u8, bytes: &[u8], latest: bool, generation: u64) -> bool {
         let _ = self.pump();
-        if self.phase != GridPhase::Direct {
+        if generation != 0 && generation != self.generation {
+            return false;
+        }
+        if self.failed_route || self.phase != GridPhase::Direct {
             return false;
         }
         let Some(link) = self.edges.get_mut(&seat) else {
@@ -2092,21 +2500,57 @@ impl<C: Clock> GridMesh<C> {
         if self.phase != GridPhase::Idle {
             return Err(MeshError::AlreadyStarted);
         }
+        let effective = self.effective_policy()?;
+        if !effective.may_send_relay_or_server() {
+            return Err(MeshError::InvalidRelayPolicy);
+        }
         if !stun_only_servers(&self.ice) {
             return Err(MeshError::StandaloneRequired);
         }
         self.phase = GridPhase::Relay;
         self.admission_open = true;
         self.live |= 1 << self.seat;
+        self.route_generation = self.route_generation.saturating_add(1).max(1);
+        self.failed_route = false;
         self.events.push(MeshEvent::Route(RouteKind::Relay));
+        self.note_work();
+        Ok(())
+    }
+
+    /// Begin a DirectOnly mesh without announcing a WSS relay route.
+    pub fn start_direct(&mut self) -> Result<(), MeshError> {
+        if self.phase != GridPhase::Idle {
+            return Err(MeshError::AlreadyStarted);
+        }
+        let effective = self.effective_policy()?;
+        if !effective.allows_direct() {
+            return Err(MeshError::InvalidRelayPolicy);
+        }
+        if !stun_only_servers(&self.ice) {
+            return Err(MeshError::StandaloneRequired);
+        }
+        self.phase = GridPhase::Relay;
+        self.admission_open = true;
+        self.live |= 1 << self.seat;
+        self.route_generation = self.route_generation.saturating_add(1).max(1);
+        self.failed_route = false;
         self.note_work();
         Ok(())
     }
 
     /// Begin the standalone mesh. Arms the 9 s formation deadline.
     pub fn begin_mesh(&mut self, owner: u8, mask: u8) -> Result<(), MeshError> {
-        if self.phase != GridPhase::Relay {
+        let effective = self.effective_policy()?;
+        if !effective.allows_direct() {
+            return Err(MeshError::InvalidRelayPolicy);
+        }
+        let ready = self.phase == GridPhase::Relay
+            || (self.phase == GridPhase::Idle && !effective.may_send_relay_or_server());
+        if !ready {
             return Err(MeshError::NotStarted);
+        }
+        if self.phase == GridPhase::Idle {
+            self.start_direct()?;
         }
         if owner >= self.count || (mask & (1 << self.seat)) == 0 || (mask & (1 << owner)) == 0 {
             return Err(MeshError::InvalidSeat);
@@ -2118,6 +2562,10 @@ impl<C: Clock> GridMesh<C> {
         self.mask = mask;
         self.phase = GridPhase::Meshing;
         self.generation = 1;
+        for link in self.edges.values_mut() {
+            let _ = link.set_generation(1);
+            link.set_policy(effective);
+        }
         let seats: Vec<u8> = self.edges.keys().copied().collect();
         for other in seats {
             if (mask & (1 << other)) == 0 {
@@ -2145,6 +2593,21 @@ impl<C: Clock> GridMesh<C> {
     }
 
     pub fn receive_edge_signal(&mut self, from: u8, text: &str) -> Result<(), MeshError> {
+        self.receive_edge_signal_at(from, text, self.generation)
+    }
+
+    pub fn receive_edge_signal_at(
+        &mut self,
+        from: u8,
+        text: &str,
+        generation: u64,
+    ) -> Result<(), MeshError> {
+        if generation != 0 && self.generation != 0 && generation != self.generation {
+            return Err(MeshError::StaleGeneration);
+        }
+        if self.failed_route {
+            return Err(MeshError::StaleRoute);
+        }
         if self.phase != GridPhase::Meshing && self.phase != GridPhase::Direct {
             return Ok(());
         }
@@ -2210,6 +2673,8 @@ impl<C: Clock> GridMesh<C> {
         self.phase = GridPhase::Direct;
         self.admission_open = false;
         self.commands.push(MeshCommand::CloseAdmission);
+        self.route_generation = self.route_generation.saturating_add(1).max(1);
+        self.failed_route = false;
         self.events.push(MeshEvent::Route(RouteKind::Direct));
         self.events.push(MeshEvent::AdmissionDropped);
         self.events.push(MeshEvent::Host {
@@ -2227,6 +2692,10 @@ impl<C: Clock> GridMesh<C> {
     }
 
     fn fallback_relay(&mut self) -> Result<(), MeshError> {
+        let effective = self.effective_policy()?;
+        if !effective.may_send_relay_or_server() {
+            return self.fail_closed_direct();
+        }
         self.cancel_mesh();
         for link in self.edges.values_mut() {
             link.close();
@@ -2234,14 +2703,39 @@ impl<C: Clock> GridMesh<C> {
         self.linked = 0;
         self.phase = GridPhase::Relay;
         self.admission_open = true;
+        self.route_generation = self.route_generation.saturating_add(1).max(1);
+        self.failed_route = false;
         self.events.push(MeshEvent::Route(RouteKind::Relay));
         self.note_work();
         Ok(())
     }
 
-    fn on_edge_failed(&mut self, from: u8) -> Result<(), MeshError> {
+    fn fail_closed_direct(&mut self) -> Result<(), MeshError> {
+        self.failed_route = true;
+        self.events
+            .push(MeshEvent::Failed(MeshError::InvalidRelayPolicy));
+        let _ = self.finish();
+        Err(MeshError::InvalidRelayPolicy)
+    }
+
+    /// Reject a failed mesh route. DirectOnly fails closed.
+    pub fn note_route_failed(&mut self, route_generation: u64) -> Result<(), MeshError> {
+        if route_generation != 0 && route_generation != self.route_generation {
+            return Err(MeshError::StaleRoute);
+        }
+        self.failed_route = true;
         if self.phase == GridPhase::Meshing {
             return self.fallback_relay();
+        }
+        if self.phase == GridPhase::Direct {
+            return self.finish();
+        }
+        Ok(())
+    }
+
+    fn on_edge_failed(&mut self, from: u8) -> Result<(), MeshError> {
+        if self.phase == GridPhase::Meshing {
+            return self.note_route_failed(self.route_generation);
         }
         if self.phase == GridPhase::Direct {
             return self.drop_peer(from);
@@ -2350,15 +2844,31 @@ impl<C: Clock> GridMesh<C> {
     }
 
     pub fn apply_election(&mut self, result: &ElectionResult) -> Result<(), MeshError> {
+        let next = self.generation.saturating_add(1).max(1);
+        self.migrate_owner(result.owner, next, result.tick)
+    }
+
+    /// Owner migration. Older generations fail closed.
+    pub fn migrate_owner(&mut self, seat: u8, generation: u64, tick: u64) -> Result<(), MeshError> {
+        if seat >= self.count {
+            return Err(MeshError::InvalidSeat);
+        }
+        if generation == 0 || (self.generation != 0 && generation <= self.generation) {
+            return Err(MeshError::StaleGeneration);
+        }
         self.clock.cancel_kind(TimerKind::OwnerLiveness);
-        self.owner = result.owner;
+        self.owner = seat;
         if self.owner != self.seat {
             self.clock
                 .arm_owner_liveness()
                 .map_err(|_| MeshError::Clock)?;
         }
-        self.tick = result.tick;
-        self.generation = self.generation.saturating_add(1);
+        self.tick = tick;
+        self.generation = generation;
+        self.failed_route = false;
+        for link in self.edges.values_mut() {
+            let _ = link.set_generation(generation);
+        }
         self.events.push(MeshEvent::Host {
             seat: self.owner,
             generation: self.generation,
@@ -2366,6 +2876,25 @@ impl<C: Clock> GridMesh<C> {
         });
         self.note_work();
         Ok(())
+    }
+
+    pub fn accept_host_event(
+        &mut self,
+        seat: u8,
+        generation: u64,
+        tick: u64,
+    ) -> Result<(), MeshError> {
+        if generation < self.generation {
+            return Err(MeshError::StaleGeneration);
+        }
+        if generation == self.generation {
+            if seat != self.owner {
+                return Err(MeshError::StaleGeneration);
+            }
+            self.tick = tick;
+            return Ok(());
+        }
+        self.migrate_owner(seat, generation, tick)
     }
 }
 
@@ -4282,5 +4811,296 @@ mod tests {
         assert!(saw_latest, "latest native frame missing");
         offerer.close();
         answerer.close();
+    }
+
+    #[test]
+    fn peer_link_enforces_room_policy_and_stale_generation() {
+        let mut direct = PeerLink::new(
+            true,
+            IceConfig::lan(),
+            false,
+            LinkDriver::Scripted { succeed: true },
+        );
+        direct.set_policy(RoomPolicy::DirectOnly);
+        direct.start(false).unwrap();
+        let relay = encode_rendezvous_rtc(&LinkSignal::Candidate(Some(IceCandidate {
+            candidate: "candidate:3 1 UDP 1 198.51.100.9 9 typ relay".into(),
+            sdp_mid: Some("0".into()),
+            sdp_m_line_index: Some(0),
+            username_fragment: None,
+        })))
+        .unwrap();
+        let offer = direct.drain_signals();
+        assert!(!offer.is_empty());
+        let mut answerer = PeerLink::new(
+            false,
+            IceConfig::lan(),
+            false,
+            LinkDriver::Scripted { succeed: true },
+        );
+        answerer.set_policy(RoomPolicy::DirectOnly);
+        answerer.start(false).unwrap();
+        answerer.receive_text(&offer[0], false).unwrap();
+        answerer.receive_text(&relay, false).unwrap();
+        assert!(!answerer.closed());
+
+        let mut gated = PeerLink::new(
+            true,
+            IceConfig::lan(),
+            false,
+            LinkDriver::Scripted { succeed: true },
+        );
+        gated.set_signaling_allowed(false);
+        assert_eq!(gated.start(false), Err(MeshError::SignalingBeforePermission));
+
+        let mut server = PeerLink::new(
+            true,
+            IceConfig::lan(),
+            false,
+            LinkDriver::Scripted { succeed: true },
+        );
+        server.set_policy(RoomPolicy::ServerOnly);
+        assert_eq!(server.start(false), Err(MeshError::RelayRequired));
+
+        let mut live = PeerLink::new(
+            true,
+            IceConfig::lan(),
+            false,
+            LinkDriver::Scripted { succeed: true },
+        );
+        live.start(false).unwrap();
+        live.on_channel_open(CHANNEL_RELIABLE, ChannelReliability::reliable())
+            .unwrap();
+        live.on_channel_open(CHANNEL_LATEST, ChannelReliability::latest())
+            .unwrap();
+        assert!(live.send(b"ok", false));
+        live.set_generation(2).unwrap();
+        assert!(!live.send_at(b"old", false, 1));
+        assert_eq!(
+            live.receive_text_at("rtc:{\"candidate\":null}", false, 1),
+            Err(MeshError::StaleGeneration)
+        );
+        assert_eq!(live.set_generation(1), Err(MeshError::StaleGeneration));
+    }
+
+    #[test]
+    fn two_seat_policy_direct_only_fails_closed_and_server_only_relays() {
+        let clock = ManualClock::new();
+        let mut direct = TwoSeatLink::new(
+            true,
+            IceConfig::lan(),
+            LinkDriver::Scripted { succeed: true },
+            &clock,
+        );
+        direct.set_policy(RoomPolicy::DirectOnly);
+        direct.start().unwrap();
+        assert_eq!(direct.phase(), TwoSeatPhase::Negotiating);
+        clock.advance_ms(DIRECT_FALLBACK_MS);
+        assert_eq!(direct.on_wakeup(), Err(MeshError::InvalidRelayPolicy));
+        assert_eq!(direct.phase(), TwoSeatPhase::Closed);
+        assert_ne!(direct.route(), Some(RouteKind::Relay));
+        assert!(!direct
+            .drain_commands()
+            .iter()
+            .any(|cmd| matches!(cmd, MeshCommand::SendSignal { text, .. } if text == "relay")));
+
+        let clock = ManualClock::new();
+        let mut failed = TwoSeatLink::new(
+            true,
+            IceConfig::lan(),
+            LinkDriver::Scripted { succeed: false },
+            &clock,
+        );
+        failed.set_policy(RoomPolicy::DirectOnly);
+        assert_eq!(failed.start(), Err(MeshError::InvalidRelayPolicy));
+        assert_ne!(failed.route(), Some(RouteKind::Relay));
+
+        let clock = ManualClock::new();
+        let mut server = TwoSeatLink::new(
+            true,
+            IceConfig::lan(),
+            LinkDriver::Scripted { succeed: true },
+            &clock,
+        );
+        server.set_policy(RoomPolicy::ServerOnly);
+        server.start().unwrap();
+        assert_eq!(server.phase(), TwoSeatPhase::Relay);
+        assert_eq!(server.route(), Some(RouteKind::Relay));
+        assert!(server
+            .drain_commands()
+            .iter()
+            .any(|cmd| matches!(cmd, MeshCommand::SendSignal { text, .. } if text == "relay")));
+
+        let clock = ManualClock::new();
+        let mut overridden = TwoSeatLink::new(
+            true,
+            IceConfig::lan(),
+            LinkDriver::Scripted { succeed: true },
+            &clock,
+        );
+        overridden
+            .set_member_policy(1, RoomPolicy::ServerOnly)
+            .unwrap();
+        overridden.start().unwrap();
+        assert_eq!(overridden.phase(), TwoSeatPhase::Relay);
+        assert_eq!(overridden.policy(), RoomPolicy::ServerOnly);
+
+        let clock = ManualClock::new();
+        let mut mixed = TwoSeatLink::new(
+            true,
+            IceConfig::lan(),
+            LinkDriver::Scripted { succeed: true },
+            &clock,
+        );
+        mixed.set_policy(RoomPolicy::DirectOnly);
+        assert_eq!(
+            mixed.set_member_policy(1, RoomPolicy::ServerOnly),
+            Err(MeshError::Policy(PolicyError::IncompatibleDirectAndServer))
+        );
+    }
+
+    #[test]
+    fn two_seat_owner_migration_rejects_stale_events_and_route_failure() {
+        let clock = ManualClock::new();
+        let mut live = TwoSeatLink::new(
+            true,
+            IceConfig::lan(),
+            LinkDriver::Scripted { succeed: true },
+            &clock,
+        );
+        live.start().unwrap();
+        live.on_channels_open().unwrap();
+        live.receive_signal("ready").unwrap();
+        assert_eq!(live.phase(), TwoSeatPhase::Direct);
+        assert_eq!(live.owner(), 0);
+        assert_eq!(live.generation(), 1);
+        assert!(live
+            .drain_events()
+            .iter()
+            .any(|event| matches!(event, MeshEvent::Host { seat: 0, generation: 1, .. })));
+
+        live.migrate_owner(1, 2, 12).unwrap();
+        assert_eq!(live.owner(), 1);
+        assert_eq!(live.generation(), 2);
+        assert_eq!(
+            live.accept_host_event(0, 1, 12),
+            Err(MeshError::StaleGeneration)
+        );
+        assert_eq!(
+            live.receive_signal_at("ready", 1),
+            Err(MeshError::StaleGeneration)
+        );
+        assert!(!live.send_at(b"late", false, 1));
+        assert_eq!(
+            live.migrate_owner(0, 2, 13),
+            Err(MeshError::StaleGeneration)
+        );
+        live.receive_signal("host:1:2:14").unwrap();
+        assert_eq!(live.generation(), 2);
+
+        let stale_route = live.route_generation();
+        live.note_route_failed(stale_route).unwrap();
+        assert_eq!(live.phase(), TwoSeatPhase::Closed);
+        assert_eq!(
+            live.note_route_failed(stale_route + 7),
+            Err(MeshError::StaleRoute)
+        );
+
+        let clock = ManualClock::new();
+        let mut guest = TwoSeatLink::new(
+            false,
+            IceConfig::lan(),
+            LinkDriver::Scripted { succeed: true },
+            &clock,
+        );
+        guest.start().unwrap();
+        guest.on_channels_open().unwrap();
+        guest.receive_signal("direct").unwrap();
+        assert_eq!(guest.phase(), TwoSeatPhase::Direct);
+        assert_eq!(guest.owner(), 0);
+        clock.advance_ms(room_clock::OWNER_LIVENESS_MS);
+        guest.on_wakeup().unwrap();
+        assert_eq!(guest.owner(), 1);
+        assert_eq!(guest.generation(), 2);
+        assert_eq!(guest.phase(), TwoSeatPhase::Direct);
+        assert_eq!(
+            guest.note_route_failed(0),
+            Ok(())
+        );
+        assert_eq!(guest.phase(), TwoSeatPhase::Closed);
+    }
+
+    #[test]
+    fn mesh_direct_only_never_falls_back_to_relay() {
+        let clock = ManualClock::new();
+        let mut mesh = GridMesh::new(
+            3,
+            0,
+            IceConfig::lan(),
+            &clock,
+            LinkDriver::Scripted { succeed: true },
+        )
+        .unwrap();
+        mesh.set_policy(RoomPolicy::DirectOnly);
+        assert_eq!(mesh.start_relay(), Err(MeshError::InvalidRelayPolicy));
+        mesh.begin_mesh(0, 0b111).unwrap();
+        assert_eq!(mesh.phase(), GridPhase::Meshing);
+        clock.advance_ms(MESH_MS);
+        assert_eq!(mesh.on_wakeup(), Err(MeshError::InvalidRelayPolicy));
+        assert_eq!(mesh.phase(), GridPhase::Closed);
+        assert!(!mesh
+            .drain_events()
+            .iter()
+            .any(|event| matches!(event, MeshEvent::Route(RouteKind::Relay))));
+
+        let clock = ManualClock::new();
+        let mut server = GridMesh::new(
+            3,
+            0,
+            IceConfig::lan(),
+            &clock,
+            LinkDriver::Scripted { succeed: true },
+        )
+        .unwrap();
+        server.set_policy(RoomPolicy::ServerOnly);
+        server.start_relay().unwrap();
+        assert_eq!(server.phase(), GridPhase::Relay);
+        assert_eq!(
+            server.begin_mesh(0, 0b111),
+            Err(MeshError::InvalidRelayPolicy)
+        );
+        assert_eq!(server.phase(), GridPhase::Relay);
+
+        let clock = ManualClock::new();
+        let mut live = GridMesh::new(
+            3,
+            1,
+            IceConfig::lan(),
+            &clock,
+            LinkDriver::Scripted { succeed: true },
+        )
+        .unwrap();
+        live.start_relay().unwrap();
+        live.begin_mesh(0, 0b111).unwrap();
+        live.on_edge_open(0).unwrap();
+        live.on_edge_open(2).unwrap();
+        assert_eq!(live.generation(), 1);
+        live.migrate_owner(1, 2, 9).unwrap();
+        assert_eq!(live.owner(), 1);
+        assert_eq!(
+            live.accept_host_event(0, 1, 9),
+            Err(MeshError::StaleGeneration)
+        );
+        assert_eq!(
+            live.receive_edge_signal_at(0, "grid:{}", 1),
+            Err(MeshError::StaleGeneration)
+        );
+        let route = live.route_generation();
+        live.note_route_failed(route).unwrap();
+        assert_eq!(live.phase(), GridPhase::Closed);
+        assert_eq!(
+            live.note_route_failed(route + 7),
+            Err(MeshError::StaleRoute)
+        );
     }
 }

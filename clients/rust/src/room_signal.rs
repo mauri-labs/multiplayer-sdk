@@ -2535,16 +2535,18 @@ mod tests {
             for events in &receivers {
                 until(events, |e| matches!(e, RoomEvent::Dropped { seat: 0 }));
             }
-            let history = (1..=12)
-                .map(|tick| (tick, vec![0; count as usize * 4]))
-                .collect();
-            let report =
-                crate::room_mesh::make_report(12, &history, &Default::default(), count).unwrap();
-            for survivor in &guests {
+            for (index, survivor) in guests.iter().enumerate() {
+                let tick = if index == 0 { 11 } else { 12 };
+                let history = (1..=tick)
+                    .map(|tick| (tick, vec![0; count as usize * 4]))
+                    .collect();
+                let report =
+                    crate::room_mesh::make_report(tick, &history, &Default::default(), count)
+                        .unwrap();
                 survivor
                     .command(RoomCommand::Vote {
                         members: u16::from(full & !1),
-                        report: report.clone(),
+                        report,
                     })
                     .unwrap();
             }
@@ -2552,11 +2554,8 @@ mod tests {
                 until(events, |e| {
                     matches!(
                         e,
-                        RoomEvent::Host {
-                            seat: 1,
-                            generation: 2,
-                            tick: 12
-                        }
+                        RoomEvent::Host { seat: 1, generation: 2, tick: 12, replay }
+                            if replay.get(&12) == Some(&vec![0; count as usize * 4])
                     )
                 });
             }
