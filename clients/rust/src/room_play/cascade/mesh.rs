@@ -241,45 +241,30 @@ impl PlayMesh {
         relay: impl Fn(u8, String) -> Result<(), RoomError>,
     ) -> Result<(), RoomError> {
         let commands = self.mesh.drain_commands();
-        let mut index = 0;
-        while index < commands.len() {
-            if matches!(commands[index], MeshCommand::SendSignal { .. }) {
-                let start = index;
-                index += 1;
-                while index < commands.len()
-                    && matches!(commands[index], MeshCommand::SendSignal { .. })
-                {
-                    index += 1;
+        let seat = self.seat;
+        handle_relay_commands(
+            self.active(),
+            &commands,
+            |batch| Self::relay_signals_fair(seat, batch, &relay),
+            || {
+                if self.seat == 0 {
+                    self.ready |= 1;
+                } else {
+                    relay(0, format!("{MESH_PREFIX}ready"))?;
                 }
-                self.relay_signals_fair(&commands[start..index], &relay)?;
-                continue;
-            }
-            match &commands[index] {
-                MeshCommand::SendSignal { .. } => unreachable!(),
-                MeshCommand::CloseAdmission if self.active() => {}
-                MeshCommand::CloseAdmission => {
-                    if self.seat == 0 {
-                        self.ready |= 1;
-                    } else {
-                        relay(0, format!("{MESH_PREFIX}ready"))?;
-                    }
-                    self.heartbeat = Some(Instant::now() + KEEPALIVE_INTERVAL);
-                }
-                MeshCommand::CloseLink => return Err(RoomError::Closed),
-                _ => {}
-            }
-            index += 1;
-        }
-        Ok(())
+                self.heartbeat = Some(Instant::now() + KEEPALIVE_INTERVAL);
+                Ok(())
+            },
+        )
     }
 
     fn relay_signals_fair(
-        &self,
+        local_seat: u8,
         commands: &[MeshCommand],
         relay: &impl Fn(u8, String) -> Result<(), RoomError>,
     ) -> Result<(), RoomError> {
         for (seat, text) in fair_signal_refs(commands) {
-            let (target, numbered) = if self.seat == 0 { (seat, 0) } else { (0, seat) };
+            let (target, numbered) = if local_seat == 0 { (seat, 0) } else { (0, seat) };
             relay(target, format!("{MESH_PREFIX}edge:{numbered}:{text}"))?;
         }
         Ok(())
@@ -355,6 +340,40 @@ impl Drop for PlayMesh {
     }
 }
 
+/// Apply drained mesh commands. After commit, late ICE is discarded without
+/// consulting the admission relay. CloseLink still fails the mesh.
+fn handle_relay_commands(
+    active: bool,
+    commands: &[MeshCommand],
+    mut on_signals: impl FnMut(&[MeshCommand]) -> Result<(), RoomError>,
+    mut on_close_admission: impl FnMut() -> Result<(), RoomError>,
+) -> Result<(), RoomError> {
+    let mut index = 0;
+    while index < commands.len() {
+        if matches!(commands[index], MeshCommand::SendSignal { .. }) {
+            let start = index;
+            index += 1;
+            while index < commands.len() && matches!(commands[index], MeshCommand::SendSignal { .. })
+            {
+                index += 1;
+            }
+            if !active {
+                on_signals(&commands[start..index])?;
+            }
+            continue;
+        }
+        match &commands[index] {
+            MeshCommand::SendSignal { .. } => unreachable!(),
+            MeshCommand::CloseAdmission if active => {}
+            MeshCommand::CloseAdmission => on_close_admission()?,
+            MeshCommand::CloseLink => return Err(RoomError::Closed),
+            _ => {}
+        }
+        index += 1;
+    }
+    Ok(())
+}
+
 /// Round-robin ICE/bootstrap signals by mesh seat. Every drained signal is kept.
 fn fair_signal_refs(commands: &[MeshCommand]) -> Vec<(u8, &str)> {
     let mut by_seat: BTreeMap<u8, VecDeque<&str>> = BTreeMap::new();
@@ -405,5 +424,66 @@ mod tests {
             assert_eq!(*seat, slot as u8 + 1);
             assert_eq!(*text, format!("{}:{wave}", slot as u8 + 1));
         }
+    }
+
+    fn failed_relay(_: &[MeshCommand]) -> Result<(), RoomError> {
+        Err(RoomError::Closed)
+    }
+
+    fn failed_admission() -> Result<(), RoomError> {
+        Err(RoomError::Closed)
+    }
+
+    #[test]
+    fn active_mesh_discards_late_ice_without_consulting_failed_relay() {
+        let commands = vec![
+            MeshCommand::SendSignal {
+                seat: 1,
+                text: "r".repeat(178),
+            },
+            MeshCommand::CloseAdmission,
+        ];
+        let consulted = std::cell::Cell::new(false);
+        let result = handle_relay_commands(
+            true,
+            &commands,
+            |batch| {
+                consulted.set(true);
+                failed_relay(batch)
+            },
+            || {
+                consulted.set(true);
+                failed_admission()
+            },
+        );
+        assert_eq!(result, Ok(()));
+        assert!(!consulted.get());
+    }
+
+    #[test]
+    fn active_mesh_still_fails_on_close_link_after_late_ice() {
+        let commands = vec![
+            MeshCommand::SendSignal {
+                seat: 1,
+                text: "r".repeat(178),
+            },
+            MeshCommand::CloseLink,
+        ];
+        assert_eq!(
+            handle_relay_commands(true, &commands, failed_relay, failed_admission),
+            Err(RoomError::Closed)
+        );
+    }
+
+    #[test]
+    fn precommit_send_signal_still_consults_failed_relay() {
+        let commands = vec![MeshCommand::SendSignal {
+            seat: 1,
+            text: "r".repeat(178),
+        }];
+        assert_eq!(
+            handle_relay_commands(false, &commands, failed_relay, failed_admission),
+            Err(RoomError::Closed)
+        );
     }
 }
