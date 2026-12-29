@@ -18,6 +18,10 @@ impl LanRoom {
         }
     }
 
+    pub(super) fn socket(&self) -> Arc<LanHost> {
+        self.socket.clone()
+    }
+
     pub(super) fn send(&self, seat: u8, bytes: Vec<u8>) -> Result<(), RoomError> {
         let peer = *self
             .peers

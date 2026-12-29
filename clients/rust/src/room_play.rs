@@ -5,11 +5,13 @@
 //! thread. Events contain only room state and ordered input, so the same
 //! driver can serve a headless simulation or a native game.
 mod arena;
+mod cascade;
 mod lan;
 mod peer;
 mod quality;
 
 pub use arena::{parse_arena_admission, ArenaRoom};
+pub use cascade::{CascadeRoom, CascadeWan};
 pub use lan::LanRoom;
 pub use peer::{PeerPath, PeerRoom};
 

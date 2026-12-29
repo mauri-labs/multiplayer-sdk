@@ -11,6 +11,7 @@ const ELECTION_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Transport used to bootstrap a peer room.
 pub enum PeerPath {
+    Cascade(CascadeRoom),
     Internet,
     Listen(LanRoom),
     Connect(LanConfig),
@@ -30,13 +31,19 @@ impl Driver {
     pub fn run_peer(
         self,
         room: PeerRoom,
-        mut emit: impl FnMut(Event) -> Result<(), RoomError>,
+        emit: impl FnMut(Event) -> Result<(), RoomError>,
     ) -> Result<(), RoomError> {
         let PeerRoom {
             config: cfg,
             creator,
             path,
         } = room;
+        if let PeerPath::Cascade(room) = path {
+            if !room.matches(&cfg, creator) {
+                return Err(RoomError::InvalidConfig);
+            }
+            return self.run_cascade(room, emit);
+        }
         let count = cfg.count;
         if !valid_count(count)
             || matches!(&path, PeerPath::Listen(_)) && !creator
@@ -44,30 +51,76 @@ impl Driver {
         {
             return Err(RoomError::InvalidConfig);
         }
-        let full = u8::MAX >> (8 - count);
-        let id = cfg.room.clone();
-        let ticket = cfg.ticket.clone();
-        let release = cfg.release.clone();
+        let identity = PlayIdentity {
+            count,
+            id: cfg.room.clone(),
+            ticket: cfg.ticket.clone(),
+            release: cfg.release.clone(),
+            creator,
+        };
         let lan = !matches!(path, PeerPath::Internet);
-        let session = match &path {
+        let transport = match path {
             PeerPath::Listen(listener) => {
                 let tx = self.tx.clone();
-                listener.start(count, ticket.clone(), move |event| {
+                listener.start(count, identity.ticket.clone(), move |event| {
                     tx.send(Message::network(event)).is_ok()
                 })?;
-                None
+                PlayTransport::Listener(listener)
             }
-            _ => {
-                let session = match &path {
-                    PeerPath::Connect(c) => RoomSession::connect_lan(c.clone()),
+            path => {
+                let session = match path {
+                    PeerPath::Connect(config) => RoomSession::connect_lan(config),
                     _ if creator => RoomSession::create_internet(cfg),
                     _ => RoomSession::join_internet(cfg),
                 }?;
                 self.forward(&session)?;
-                Some(session)
+                PlayTransport::Session(session)
             }
         };
-        let client = || session.as_ref().ok_or(RoomError::NotReady);
+        self.play_peer(identity, transport, lan, emit)
+    }
+
+    /// Run a native room with one roster and LAN-first connection attempts.
+    pub fn run_cascade(
+        self,
+        room: CascadeRoom,
+        emit: impl FnMut(Event) -> Result<(), RoomError>,
+    ) -> Result<(), RoomError> {
+        let identity = PlayIdentity {
+            count: room.invitation.count,
+            id: room.invitation.room.clone(),
+            ticket: room.invitation.ticket.clone(),
+            release: room.invitation.content_release.clone(),
+            creator: room.creator(),
+        };
+        let link = room.launch(self.tx.clone())?;
+        self.play_peer(identity, PlayTransport::Cascade(link), true, emit)
+    }
+
+    fn play_peer(
+        self,
+        identity: PlayIdentity,
+        transport: PlayTransport,
+        lan: bool,
+        mut emit: impl FnMut(Event) -> Result<(), RoomError>,
+    ) -> Result<(), RoomError> {
+        let PlayIdentity {
+            count,
+            id,
+            ticket,
+            release,
+            creator,
+        } = identity;
+        let full = u8::MAX >> (8 - count);
+        let cascade = matches!(transport, PlayTransport::Cascade(_));
+        let client = || match &transport {
+            PlayTransport::Session(session) => Ok(session),
+            _ => Err(RoomError::NotReady),
+        };
+        let send_owner = |bytes| match &transport {
+            PlayTransport::Cascade(link) => link.send(0, bytes),
+            _ => client()?.send_reliable(bytes),
+        };
         let start = Instant::now();
         let mut codec = Codec::default();
         let schema =
@@ -98,7 +151,14 @@ impl Driver {
         let mut input_seq = 0;
         let mut quality = ConfirmationQuality::default();
         let mut seq = MatchSequencer::new(count, 1).map_err(|_| RoomError::Protocol)?;
-        let mut deadline = Some(start + Duration::from_secs(18));
+        let mut deadline = Some(
+            start
+                + if cascade {
+                    super::cascade::ADMISSION_TIMEOUT
+                } else {
+                    Duration::from_secs(18)
+                },
+        );
         loop {
             let wake = election.or_else(|| {
                 seq.next_tick_deadline()
@@ -109,8 +169,10 @@ impl Driver {
             let now = start.elapsed().as_nanos();
             let via_relay = creator && count > 2 && !direct;
             let send = |dest: u8, bytes: Vec<u8>| -> Result<(), RoomError> {
-                if let PeerPath::Listen(listener) = &path {
-                    return listener.send(dest, bytes);
+                match &transport {
+                    PlayTransport::Listener(listener) => return listener.send(dest, bytes),
+                    PlayTransport::Cascade(link) => return link.send(dest, bytes),
+                    _ => {}
                 }
                 if via_relay {
                     client()?.command(RoomCommand::Relay {
@@ -150,15 +212,11 @@ impl Driver {
                         if lan && !creator {
                             // LAN admission authenticates the socket. The host assigns
                             // a player seat only after the invitation is verified.
-                            client()?
-                                .send_reliable(
-                                    codec
-                                        .encode(
-                                            &json!({"type":"auth","protocol":1,"ticket":ticket}),
-                                        )
-                                        .map_err(|_| RoomError::Protocol)?,
-                                )
-                                .map_err(|_| RoomError::Protocol)?;
+                            send_owner(
+                                codec
+                                    .encode(&json!({"type":"auth","protocol":1,"ticket":ticket}))
+                                    .map_err(|_| RoomError::Protocol)?,
+                            )?;
                             handshake = true;
                             direct = true;
                             route = true;
@@ -190,9 +248,7 @@ impl Driver {
                             let bytes = codec
                                 .encode(&json!({"type":"auth","protocol":1,"ticket":ticket}))
                                 .map_err(|_| RoomError::Protocol)?;
-                            client()?
-                                .send_reliable(bytes)
-                                .map_err(|_| RoomError::Protocol)?;
+                            send_owner(bytes)?;
                             handshake = true;
                         }
                         if negotiating && !d {
@@ -372,14 +428,9 @@ impl Driver {
                 ready |= 1;
             }
             if !creator && loaded && !sent_ready && ready != 0 {
-                client()?.send_reliable(
-                    codec
-                        .encode(
-                            &json!({"type":"signal","signal":if count>2 && mesh_host && !lan {"peer"} else {"ready"},"tick":1}),
-                        )
-                        .map_err(|_| RoomError::Protocol)?,
-                )
-                .map_err(|_| RoomError::Protocol)?;
+                send_owner(codec
+                    .encode(&json!({"type":"signal","signal":if count>2 && mesh_host && !lan {"peer"} else {"ready"},"tick":1}))
+                    .map_err(|_| RoomError::Protocol)?)?;
                 sent_ready = true;
                 for seat in 0..count {
                     seq.ready(seat, 1, now).map_err(|_| RoomError::Protocol)?;
@@ -388,7 +439,7 @@ impl Driver {
                 started = true;
             }
             if creator && !started && ready == full && route {
-                if count > 2 && mesh_mask != full {
+                if cascade || count > 2 && mesh_mask != full {
                     fallback = true;
                 }
                 if count > 2 && !direct && !negotiating && !fallback {
@@ -400,7 +451,7 @@ impl Driver {
                         .map_err(|_| RoomError::Protocol)?;
                     negotiating = true;
                 } else if count == 2 || direct || fallback {
-                    if (lan || fallback) && count > 2 {
+                    if !cascade && (lan || fallback) && count > 2 {
                         let relay = codec
                             .encode(&json!({"type":"signal","matchId":id,"signal":"relay"}))
                             .map_err(|_| RoomError::Protocol)?;
@@ -424,20 +475,30 @@ impl Driver {
                     if local == owner {
                         input(&mut seq, local, input_seq, &payload)?;
                     } else {
-                        client()?
-                            .send_reliable(
-                                codec
-                                    .encode(
-                                        &json!({"type":"input","seq":input_seq,"payload":payload}),
-                                    )
-                                    .map_err(|_| RoomError::Protocol)?,
-                            )
-                            .map_err(|_| RoomError::Protocol)?;
+                        send_owner(
+                            codec
+                                .encode(&json!({"type":"input","seq":input_seq,"payload":payload}))
+                                .map_err(|_| RoomError::Protocol)?,
+                        )?;
                     }
                 }
             }
         }
     }
+}
+
+struct PlayIdentity {
+    count: u8,
+    id: String,
+    ticket: String,
+    release: String,
+    creator: bool,
+}
+
+enum PlayTransport {
+    Listener(LanRoom),
+    Session(RoomSession),
+    Cascade(super::cascade::CascadeLink),
 }
 
 fn reconcile(

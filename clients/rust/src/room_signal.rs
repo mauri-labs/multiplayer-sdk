@@ -566,6 +566,7 @@ pub struct RoomSignal<C: Clock> {
     detached: bool,
     sealed: bool,
     live_seats: HashMap<u8, ()>,
+    socket_liveness: bool,
     registration: Option<crate::room_clock::TimerId>,
     fallback: Option<crate::room_clock::TimerId>,
 }
@@ -609,6 +610,7 @@ impl<C: Clock> RoomSignal<C> {
             detached: false,
             sealed: false,
             live_seats: HashMap::new(),
+            socket_liveness: false,
             registration: None,
             fallback: None,
         })
@@ -1204,7 +1206,7 @@ impl<C: Clock> RoomSignal<C> {
         self.live_seats.insert(slot, ());
         if self.config.count == 2 {
             self.clock.attach_peer().map_err(|_| SignalError::Clock)?;
-        } else {
+        } else if !self.socket_liveness {
             self.clock
                 .arm(
                     TimerKind::Custom(TIMER_SEAT_LIVE + u32::from(slot)),
@@ -1230,7 +1232,7 @@ impl<C: Clock> RoomSignal<C> {
             self.clock
                 .note_peer_activity()
                 .map_err(|_| SignalError::Clock)?;
-        } else if self.config.count >= 3 {
+        } else if self.config.count >= 3 && !self.socket_liveness {
             let slot = if self.creator { source } else { 0 };
             if self.live_seats.contains_key(&slot) {
                 let kind = TimerKind::Custom(TIMER_SEAT_LIVE + u32::from(slot));
@@ -1392,8 +1394,25 @@ impl SignalSession {
     /// Dial the rendezvous URL, negotiate `arena.protobuf.v1`, and send the
     /// create or join introduction. The 12 s registration deadline is armed.
     pub async fn connect(config: RoomConfig, creator: bool) -> Result<Self, SignalError> {
+        Self::connect_with_socket_liveness(config, creator, false).await
+    }
+
+    /// Group signaling for a transport cascade. Admission socket close/leave
+    /// events own the broker slots until ICE commits. A gameplay inactivity
+    /// timer would expire while the rest of the room is still choosing a route.
+    #[cfg(feature = "arena-protobuf")]
+    pub(crate) async fn connect_cascade(config: RoomConfig, creator: bool) -> Result<Self, SignalError> {
+        Self::connect_with_socket_liveness(config, creator, true).await
+    }
+
+    async fn connect_with_socket_liveness(
+        config: RoomConfig,
+        creator: bool,
+        socket_liveness: bool,
+    ) -> Result<Self, SignalError> {
         let now_ms = unix_now_ms();
         let mut signal = RoomSignal::system(config.clone(), creator, now_ms)?;
+        signal.socket_liveness = socket_liveness;
         signal.start()?;
         let mut session = Self {
             config,
@@ -1902,7 +1921,7 @@ pub fn rendezvous_config(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::room_clock::{Clock, ManualClock, TimerKind, LIVENESS_MS, RECONNECT_INITIAL_MS};
     use crate::room_transport::{ARENA_JSON, SIGNAL_QUEUE};
@@ -2754,7 +2773,31 @@ mod tests {
         }
     }
 
-    struct TestBroker {
+    #[derive(Default)]
+    pub(crate) struct BrokerProbe {
+        pub block_ice: bool,
+        pub connects: std::sync::atomic::AtomicUsize,
+        pub matches: std::sync::atomic::AtomicUsize,
+        pub registered: tokio::sync::Notify,
+        pub signals: std::sync::atomic::AtomicUsize,
+    }
+
+    #[cfg(feature = "arena-protobuf")]
+    pub(crate) fn cascade_lan_host() -> (crate::rooms::LanHost, String) {
+        use crate::rooms::{LanHost, LanHostConfig, LanInviteEndpoint};
+        use sha2::{Digest, Sha256};
+        let pki = mint_pki();
+        let leaf = &validate_pinned_roots(&pki.cert_chain).unwrap()[0];
+        let pin = format!("{:x}", Sha256::digest(leaf));
+        let host = LanHost::bind(LanHostConfig::peer_room(
+            "127.0.0.1:0".parse().unwrap(),
+            loopback_server_config(&pki.cert_chain, &pki.private_key),
+            LanInviteEndpoint::new("/lan", "https://127.0.0.1"),
+        )).unwrap();
+        (host, pin)
+    }
+
+    pub(crate) struct TestBroker {
         url: String,
         stop: tokio::sync::watch::Sender<bool>,
         join: Option<tokio::task::JoinHandle<()>>,
@@ -2771,12 +2814,19 @@ mod tests {
         }
 
         async fn bind(server: Option<std::sync::Arc<rustls::ServerConfig>>) -> Self {
+            Self::with_probe(server, std::sync::Arc::new(BrokerProbe::default())).await
+        }
+
+        pub(crate) async fn with_probe(
+            server: Option<std::sync::Arc<rustls::ServerConfig>>,
+            probe: std::sync::Arc<BrokerProbe>,
+        ) -> Self {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let (stop, stop_rx) = tokio::sync::watch::channel(false);
             let scheme = if server.is_some() { "wss" } else { "ws" };
             let url = format!("{scheme}://127.0.0.1:{}/grid", addr.port());
-            let join = tokio::spawn(run_test_broker(listener, server, stop_rx));
+            let join = tokio::spawn(run_test_broker(listener, server, stop_rx, probe));
             Self {
                 url,
                 stop,
@@ -2784,7 +2834,7 @@ mod tests {
             }
         }
 
-        fn url(&self) -> String {
+        pub(crate) fn url(&self) -> String {
             self.url.clone()
         }
     }
@@ -2887,8 +2937,12 @@ mod tests {
         listener: tokio::net::TcpListener,
         server: Option<std::sync::Arc<rustls::ServerConfig>>,
         mut stop: tokio::sync::watch::Receiver<bool>,
+        probe: std::sync::Arc<BrokerProbe>,
     ) {
-        let state = std::sync::Arc::new(tokio::sync::Mutex::new(BrokerState::default()));
+        let state = std::sync::Arc::new(tokio::sync::Mutex::new(BrokerState {
+            probe,
+            ..BrokerState::default()
+        }));
         loop {
             tokio::select! {
                 _ = stop.changed() => {
@@ -2922,6 +2976,7 @@ mod tests {
         rooms: std::collections::HashMap<String, BrokerRoom>,
         next_id: u64,
         conns: std::collections::HashMap<u64, tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
+        probe: std::sync::Arc<BrokerProbe>,
     }
 
     struct BrokerRoom {
@@ -2975,6 +3030,7 @@ mod tests {
         let id = {
             let mut guard = state.lock().await;
             guard.next_id += 1;
+            guard.probe.connects.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let id = guard.next_id;
             guard.conns.insert(id, tx);
             id
@@ -3054,6 +3110,7 @@ mod tests {
                         sealed: false,
                     },
                 );
+                guard.probe.registered.notify_one();
                 drop(guard);
                 broker_send(state, id, encode_frame(KIND_ACCEPT, 0, &[]).unwrap()).await;
                 Ok(())
@@ -3103,6 +3160,14 @@ mod tests {
             .unwrap_or(0);
         match kind {
             KIND_MATCH | KIND_SIGNAL => {
+                if kind == KIND_MATCH {
+                    guard.probe.matches.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                } else if decode_arena_signal(payload).is_ok_and(|signal| signal.starts_with("rtc:")) {
+                    guard.probe.signals.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if guard.probe.block_ice {
+                        return Ok(());
+                    }
+                }
                 if payload.len() > PEER_ROOM_MAX_PAYLOAD {
                     return Err(());
                 }
