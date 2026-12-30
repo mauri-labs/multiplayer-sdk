@@ -199,26 +199,17 @@ impl Driver {
                                 }
                             }
                             "input" if pair => {
-                                let c = clock.as_mut().ok_or(RoomError::Protocol)?;
-                                if c.is_owner() {
-                                    let s = seat()?;
-                                    let n = c.input_seq(s).map_err(|_| RoomError::Protocol)? + 1;
-                                    let previous = seat_driving(c.axes(), s);
-                                    input(c, s, n, &f["payload"])?;
-                                    if Some(s) != local {
-                                        emit_pair_preview(
-                                            s,
-                                            n,
-                                            tick,
-                                            generation,
-                                            previous,
-                                            &f["payload"],
-                                            local.ok_or(RoomError::Protocol)?,
-                                            &mut hints,
-                                            &mut emit,
-                                        )?;
-                                    }
-                                }
+                                accept_pair_broadcast(
+                                    &f,
+                                    clock.as_mut().ok_or(RoomError::Protocol)?,
+                                    count,
+                                    local.ok_or(RoomError::Protocol)?,
+                                    tick,
+                                    generation,
+                                    &axes,
+                                    &mut hints,
+                                    &mut emit,
+                                )?;
                             }
                             "signal" if pair && signal == "departed" && f["tick"] == tick => {
                                 emit(Event::Departed {
@@ -320,6 +311,63 @@ fn accept_arena_preview(
     };
     if let Some(event) = hints.accept(local, seat as u8, tick, seq, axes, now_tick, generation) {
         emit(event)?;
+    }
+    Ok(())
+}
+
+/// Apply a server-validated pair `input` broadcast. Owners still sequence
+/// the payload. Every local role previews remote driving changes ahead of
+/// the next authority state. Preview de-dup uses the server `seq` only.
+fn accept_pair_broadcast(
+    frame: &Value,
+    clock: &mut MatchSequencer,
+    count: u8,
+    local: u8,
+    tick: u64,
+    generation: u64,
+    ordered_axes: &[i32],
+    hints: &mut PreviewBook,
+    emit: &mut impl FnMut(Event) -> Result<(), RoomError>,
+) -> Result<(), RoomError> {
+    let seat = frame["seat"]
+        .as_u64()
+        .filter(|n| *n < u64::from(count))
+        .map(|n| n as u8)
+        .ok_or(RoomError::Protocol)?;
+    if clock.is_owner() {
+        let n = clock.input_seq(seat).map_err(|_| RoomError::Protocol)? + 1;
+        let previous = seat_driving(clock.axes(), seat);
+        input(clock, seat, n, &frame["payload"])?;
+        if seat != local {
+            let preview_seq = frame["seq"].as_u64().ok_or(RoomError::Protocol)?;
+            emit_pair_preview(
+                seat,
+                preview_seq,
+                tick,
+                generation,
+                previous,
+                &frame["payload"],
+                local,
+                hints,
+                emit,
+            )?;
+        }
+    } else {
+        let preview_seq = frame["seq"].as_u64().ok_or(RoomError::Protocol)?;
+        if seat != local {
+            let previous = seat_driving(ordered_axes, seat);
+            emit_pair_preview(
+                seat,
+                preview_seq,
+                tick,
+                generation,
+                previous,
+                &frame["payload"],
+                local,
+                hints,
+                emit,
+            )?;
+        }
     }
     Ok(())
 }
@@ -568,5 +616,103 @@ mod tests {
                 },
             ]
         );
+    }
+
+    fn started_pair(local: u8, owner: u8) -> MatchSequencer {
+        let mut clock = MatchSequencer::with_local(2, 1, local, owner).unwrap();
+        clock.ready(0, 1, 0).unwrap();
+        clock.ready(1, 1, 0).unwrap();
+        clock
+    }
+
+    fn collect_pair_broadcast(
+        clock: &mut MatchSequencer,
+        frame: &Value,
+        local: u8,
+        ordered: &[i32],
+        hints: &mut PreviewBook,
+    ) -> Vec<Event> {
+        let mut events = Vec::new();
+        accept_pair_broadcast(
+            frame,
+            clock,
+            2,
+            local,
+            0,
+            1,
+            ordered,
+            hints,
+            &mut |event| {
+                events.push(event);
+                Ok(())
+            },
+        )
+        .unwrap();
+        events
+    }
+
+    #[test]
+    fn pair_broadcast_previews_remote_input_for_owner_and_guest() {
+        let payload = json!({"steer":10,"gas":20,"brake":0,"hand":40});
+        let remote = json!({"type":"input","seat":1,"seq":7,"payload":payload});
+        let mut owner = started_pair(0, 0);
+        let mut hints = PreviewBook::default();
+        hints.reset(2, 1);
+        let events = collect_pair_broadcast(&mut owner, &remote, 0, &[0; 8], &mut hints);
+        assert_eq!(owner.input_seq(1).unwrap(), 1);
+        assert_eq!(&owner.axes()[4..8], &[10, 20, 0, 40]);
+        assert_eq!(
+            events,
+            [Event::Preview {
+                seat: 1,
+                tick: 1,
+                seq: 7,
+                axes: [10, 20, 0, 0],
+            }]
+        );
+        assert!(collect_pair_broadcast(&mut owner, &remote, 0, &[0; 8], &mut hints).is_empty());
+
+        let guest_remote = json!({
+            "type":"input",
+            "seat":0,
+            "seq":4,
+            "payload":{"steer":11,"gas":21,"brake":0,"hand":0}
+        });
+        let mut guest = started_pair(1, 0);
+        let mut hints = PreviewBook::default();
+        hints.reset(2, 1);
+        let before = guest.axes().to_vec();
+        let events = collect_pair_broadcast(&mut guest, &guest_remote, 1, &[0; 8], &mut hints);
+        assert!(!guest.is_owner());
+        assert_eq!(guest.input_seq(0).unwrap(), 0);
+        assert_eq!(guest.axes(), before.as_slice());
+        assert_eq!(
+            events,
+            [Event::Preview {
+                seat: 0,
+                tick: 1,
+                seq: 4,
+                axes: [11, 21, 0, 0],
+            }]
+        );
+        assert!(
+            collect_pair_broadcast(&mut guest, &guest_remote, 1, &[0; 8], &mut hints).is_empty()
+        );
+
+        let echo = json!({
+            "type":"input",
+            "seat":1,
+            "seq":5,
+            "payload":{"steer":3,"gas":4,"brake":0,"hand":0}
+        });
+        assert!(collect_pair_broadcast(&mut guest, &echo, 1, &[0; 8], &mut hints).is_empty());
+        assert_eq!(guest.input_seq(1).unwrap(), 0);
+
+        let held = [11, 21, 0, 0, 0, 0, 0, 0];
+        let mut hints = PreviewBook::default();
+        hints.reset(2, 1);
+        let mut guest = started_pair(1, 0);
+        assert!(collect_pair_broadcast(&mut guest, &guest_remote, 1, &held, &mut hints).is_empty());
+        assert_eq!(guest.input_seq(0).unwrap(), 0);
     }
 }
