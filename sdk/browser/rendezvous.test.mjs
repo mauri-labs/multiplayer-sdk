@@ -62,18 +62,26 @@ class MockChannel {
     this.bufferedAmount = 0;
     this.binaryType = "blob";
     this.pair = null;
+    this.sent = [];
+    this.world = null;
   }
   send(data) {
     if (this.readyState !== "open") throw Error("closed channel");
     const bytes = data instanceof Uint8Array ? data.slice() : new Uint8Array(data);
+    this.sent.push(bytes);
+    const world = this.world;
+    if (world && typeof world.filterRtc === "function" && world.filterRtc(bytes) === false) return;
     const peer = this.pair;
-    queueMicrotask(() => {
+    const deliver = () => {
       if (peer && peer.readyState === "open") {
         peer.onmessage?.({
           data: bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
         });
       }
-    });
+    };
+    const delay = world && Number(world.rtcDelayMs) > 0 ? world.rtcDelayMs : 0;
+    if (delay) setTimeout(deliver, delay);
+    else queueMicrotask(deliver);
   }
   close() {
     if (this.readyState === "closed") return;
@@ -99,6 +107,7 @@ function installRtc(t, notify) {
     }
     createDataChannel(label, options) {
       const local = new MockChannel(label, options);
+      local.world = world;
       this.channels.push(local);
       return local;
     }
@@ -126,6 +135,7 @@ function installRtc(t, notify) {
           maxRetransmits: local.maxRetransmits,
           maxPacketLifeTime: local.maxPacketLifeTime,
         });
+        remote.world = world;
         local.pair = remote;
         remote.pair = local;
         this.channels.push(remote);
@@ -224,7 +234,7 @@ function harness(t) {
   const world = installRtc(t, notify);
   const broker = installBroker(t, notify);
   const peers = [];
-  function waitUntil(pred, label) {
+  function waitUntil(pred, label, ms = 2000) {
     if (pred()) return Promise.resolve();
     return withDeadline(new Promise((resolve) => {
       const check = () => {
@@ -233,7 +243,7 @@ function harness(t) {
         resolve();
       };
       listeners.add(check);
-    }), 2000, label);
+    }), ms, label);
   }
   function join(opts) {
     const routes = [];
@@ -273,6 +283,40 @@ function harness(t) {
     }
   });
   return { world, broker, peers, waitUntil, join, notify };
+}
+
+function openRtc(world) {
+  const channels = [];
+  for (const pc of world.pcs) {
+    for (const channel of pc.channels) channels.push(channel);
+  }
+  for (const channel of channels) {
+    if (channel.readyState === "connecting") channel.readyState = "open";
+  }
+  for (const channel of channels) channel.onopen?.();
+}
+
+function rtcSignals(world, codec) {
+  const out = [];
+  for (const pc of world.pcs) {
+    for (const channel of pc.channels) {
+      for (const bytes of channel.sent) {
+        try {
+          const message = codec.decode(bytes);
+          if (message.type === "signal" && typeof message.signal === "string") out.push(message.signal);
+        } catch {}
+      }
+    }
+  }
+  return out;
+}
+
+function answerBodies(ws, codec) {
+  return sentSignals(ws, codec)
+    .map((row) => row.signal)
+    .filter((signal) => signal.startsWith("rtc:"))
+    .map((signal) => JSON.parse(signal.slice(4)))
+    .filter((body) => body?.description?.type === "answer");
 }
 
 function signals(ws, codec) {
@@ -413,4 +457,186 @@ test("3-player Auto accepts relay after ICE failure and carries applications", a
     assert.equal(guest.ws.inbox.some((bytes) => bytes[0] === 4), true);
   }
   assert.equal(host.socket.readyState, 1);
+});
+
+test("auto-relay guest advertises qualityV1 on the RTC answer before ready", async (t) => {
+  const h = harness(t);
+  const { guests, codec } = await startCascade(h, 2, true);
+  const guest = guests[0];
+  const answers = answerBodies(guest.ws, codec);
+  assert.equal(answers.length >= 1, true);
+  assert.equal(answers.every((body) => body.qualityV1 === true), true);
+  const guestSignals = sentSignals(guest.ws, codec).map((row) => row.signal);
+  assert.equal(guestSignals.includes("quality:v1"), false);
+  assert.equal(guestSignals.some((signal) => signal === "ready"), false);
+});
+
+test("direct-only cascade omits qualityV1 and never sends quality probes", async (t) => {
+  const h = harness(t);
+  const { host, guests, codec } = await startCascade(h, 2, false);
+  const guest = guests[0];
+  const answers = answerBodies(guest.ws, codec);
+  assert.equal(answers.length >= 1, true);
+  assert.equal(answers.some((body) => body.qualityV1 === true), false);
+  openRtc(h.world);
+  await h.waitUntil(() => host.routes.includes("direct") && guest.routes.includes("direct"), "direct-only commit");
+  assert.equal(sentSignals(host.ws, codec).some((row) => row.signal.startsWith("quality:")), false);
+  assert.equal(rtcSignals(h.world, codec).some((signal) => signal.startsWith("quality:")), false);
+});
+
+test("host without qualityV1 commits as soon as both sides are ready", async (t) => {
+  const h = harness(t);
+  const codec = pinCodec();
+  const host = h.join({ count: 2, creator: true, allowRelay: true });
+  await h.waitUntil(() => host.socket.readyState === 1, "host open");
+  const guest = h.join({ count: 2, creator: false, allowRelay: true });
+  const send = guest.ws.send.bind(guest.ws);
+  guest.ws.send = (data) => {
+    const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+    if (bytes[0] === 5) {
+      try {
+        const signal = codec.decode(bytes.slice(2)).signal;
+        if (typeof signal === "string" && signal.startsWith("rtc:")) {
+          const body = JSON.parse(signal.slice(4));
+          if (body?.description?.type === "answer" && body.qualityV1 === true) {
+            delete body.qualityV1;
+            const payload = codec.encode({ type: "signal", signal: "rtc:" + JSON.stringify(body) });
+            const packet = new Uint8Array(2 + payload.byteLength);
+            packet.set([5, bytes[1]]);
+            packet.set(payload, 2);
+            return send(packet);
+          }
+        }
+      } catch {}
+    }
+    return send(data);
+  };
+  await h.waitUntil(() => guest.socket.readyState === 1 || guest.ws.inbox.some((b) => b[0] === 3), "guest accept");
+  await h.waitUntil(() => sentSignals(guest.ws, codec).some((row) => row.signal.startsWith("rtc:")), "stripped answer");
+  openRtc(h.world);
+  await h.waitUntil(() => host.routes.includes("direct") && guest.routes.includes("direct"), "legacy host-style commit");
+  assert.equal(sentSignals(host.ws, codec).some((row) => String(row.signal).startsWith("quality:q:")), false);
+});
+
+test("live quality handshake echoes paired probes and prefers direct", async (t) => {
+  const h = harness(t);
+  const { host, guests, codec } = await startCascade(h, 2, true);
+  const guest = guests[0];
+  openRtc(h.world);
+  await h.waitUntil(() => host.routes.includes("direct") && guest.routes.includes("direct"), "quality direct");
+  const hostSignals = sentSignals(host.ws, codec).map((row) => row.signal);
+  const guestSignals = sentSignals(guest.ws, codec).map((row) => row.signal);
+  for (const index of [0, 1, 2]) {
+    assert.equal(hostSignals.includes(`quality:q:r:${index}`), true);
+    assert.equal(guestSignals.includes(`quality:a:r:${index}`), true);
+  }
+  const direct = rtcSignals(h.world, codec);
+  for (const index of [0, 1, 2]) {
+    assert.equal(direct.includes(`quality:q:d:${index}`), true);
+    assert.equal(direct.includes(`quality:a:d:${index}`), true);
+  }
+  assert.equal(hostSignals.includes("quality:v1"), false);
+  assert.equal(guestSignals.includes("quality:v1"), false);
+  host.socket.send(new WireCodec().encode({ type: "auth", ticket: host.grant, protocol: 1 }));
+  guest.socket.send(new WireCodec().encode({ type: "auth", ticket: guest.grant, protocol: 1 }));
+  await h.waitUntil(() => guest.messages.length >= 1 && host.messages.length >= 1, "game frames");
+  assert.equal(guest.messages.some((bytes) => {
+    try { return String(codec.decode(bytes).signal || "").startsWith("quality:"); } catch { return false; }
+  }), false);
+  assert.equal(host.messages.some((bytes) => {
+    try { return String(codec.decode(bytes).signal || "").startsWith("quality:"); } catch { return false; }
+  }), false);
+});
+
+test("quality loss and jitter prefer relay when it is clearly better", async (t) => {
+  const h = harness(t);
+  const codec = pinCodec();
+  h.world.rtcDelayMs = 80;
+  const { host, guests } = await startCascade(h, 2, true);
+  const guest = guests[0];
+  openRtc(h.world);
+  await h.waitUntil(() => host.routes.includes("relay") && guest.routes.includes("relay"), "jitter relay", 2500);
+  guest.socket.send(new WireCodec().encode({ type: "auth", ticket: guest.grant, protocol: 1 }));
+  await h.waitUntil(() => guest.messages.length >= 1, "relay schema");
+  const schema = codec.decode(guest.messages[0]);
+  assert.equal(schema.type, "schema");
+  assert.equal(guest.ws.inbox.some((bytes) => bytes[0] === 4), true);
+});
+
+test("missing direct quality samples fall back to relay after the deadline", async (t) => {
+  const h = harness(t);
+  const codec = pinCodec();
+  h.world.filterRtc = (bytes) => {
+    try {
+      const signal = codec.decode(bytes).signal;
+      return !(typeof signal === "string" && signal.startsWith("quality:"));
+    } catch {
+      return true;
+    }
+  };
+  const { host, guests } = await startCascade(h, 2, true);
+  const guest = guests[0];
+  openRtc(h.world);
+  await h.waitUntil(() => host.routes.includes("relay") && guest.routes.includes("relay"), "loss relay", 2500);
+  h.world.filterRtc = null;
+  guest.socket.send(new WireCodec().encode({ type: "auth", ticket: guest.grant, protocol: 1 }));
+  await h.waitUntil(() => guest.messages.length >= 1, "fallback schema");
+  assert.equal(codec.decode(guest.messages[0]).type, "schema");
+});
+
+test("quality deadline with no samples keeps direct", async (t) => {
+  const h = harness(t);
+  const codec = pinCodec();
+  h.world.filterRtc = (bytes) => {
+    try {
+      const signal = codec.decode(bytes).signal;
+      return !(typeof signal === "string" && signal.startsWith("quality:"));
+    } catch {
+      return true;
+    }
+  };
+  const host = h.join({ count: 2, creator: true, allowRelay: true });
+  await h.waitUntil(() => host.socket.readyState === 1, "host open");
+  const guest = h.join({ count: 2, creator: false, allowRelay: true });
+  const send = guest.ws.send.bind(guest.ws);
+  guest.ws.send = (data) => {
+    const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+    if (bytes[0] === 5) {
+      try {
+        const signal = codec.decode(bytes.slice(2)).signal;
+        if (typeof signal === "string" && signal.startsWith("quality:a:r:")) return;
+      } catch {}
+    }
+    return send(data);
+  };
+  await h.waitUntil(() => guest.socket.readyState === 1 || guest.ws.inbox.some((b) => b[0] === 3), "guest accept");
+  await h.waitUntil(() => {
+    const started = signals(guest.ws, codec).some((row) => row.signal.startsWith("cascade:start:"));
+    return started && h.world.pcs.length === 2;
+  }, "cascade negotiate");
+  await h.waitUntil(() => sentSignals(guest.ws, codec).some((row) => row.signal.startsWith("rtc:")), "rtc answers");
+  openRtc(h.world);
+  await h.waitUntil(() => host.routes.includes("direct") && guest.routes.includes("direct"), "empty deadline direct", 2500);
+});
+
+test("ICE failure still relays without waiting for quality probes", async (t) => {
+  const h = harness(t);
+  const { host, guests } = await startCascade(h, 2, true);
+  for (const pc of h.world.pcs) pc.fail();
+  await h.waitUntil(() => host.routes.includes("relay") && guests[0].routes.includes("relay"), "ice relay");
+  assert.equal(host.socket.readyState, 1);
+});
+
+test("3-player auto-relay runs quality independently on each edge", async (t) => {
+  const h = harness(t);
+  const { host, guests, codec } = await startCascade(h, 3, true);
+  for (const guest of guests) {
+    const answers = answerBodies(guest.ws, codec);
+    assert.equal(answers.every((body) => body.qualityV1 === true), true);
+  }
+  openRtc(h.world);
+  await h.waitUntil(() => host.routes.includes("direct") && guests.every((guest) => guest.routes.includes("direct")), "3p quality");
+  const hostSignals = sentSignals(host.ws, codec);
+  assert.equal(hostSignals.filter((row) => row.signal === "quality:q:r:0" && row.slot === 1).length, 1);
+  assert.equal(hostSignals.filter((row) => row.signal === "quality:q:r:0" && row.slot === 2).length, 1);
 });

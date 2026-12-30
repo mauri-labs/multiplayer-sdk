@@ -6,6 +6,7 @@
 //! room before any simulation frames can traverse the broker.
 
 mod mesh;
+mod quality;
 pub(super) use mesh::{PlayMesh, MESH_PREFIX};
 
 use super::*;
@@ -24,7 +25,7 @@ use std::{
     future::pending,
     net::{SocketAddr, SocketAddrV4},
     num::NonZeroU16,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::{mpsc as asynchronous, watch};
 
@@ -695,6 +696,9 @@ struct Edge {
     link: Option<PeerLink>,
     remote_open: bool,
     route: WanRoute,
+    quality: quality::HostCompare,
+    guest_quality: quality::GuestEcho,
+    quality_until: Option<tokio::time::Instant>,
 }
 
 impl Edge {
@@ -703,6 +707,9 @@ impl Edge {
             link: None,
             remote_open: false,
             route: WanRoute::Connecting,
+            quality: quality::HostCompare::default(),
+            guest_quality: quality::GuestEcho::default(),
+            quality_until: None,
         }
     }
 
@@ -786,10 +793,72 @@ async fn deadline(at: Option<tokio::time::Instant>) {
     }
 }
 
+fn quality_signal(bytes: &[u8]) -> Option<String> {
+    if !quality::signal_frame_prefix(bytes) {
+        return None;
+    }
+    let text = decode_arena_signal(bytes).ok()?;
+    quality::is_quality_text(&text).then_some(text)
+}
+
+fn earliest_quality_deadline(edges: &BTreeMap<u8, Edge>) -> Option<tokio::time::Instant> {
+    edges
+        .values()
+        .filter(|edge| {
+            edge.route == WanRoute::Connecting
+                && edge.quality.started()
+                && edge.quality.decided().is_none()
+        })
+        .filter_map(|edge| edge.quality_until)
+        .min()
+}
+
+async fn send_quality_probes(
+    edge: &mut Edge,
+    signaling: &mut Option<SignalSession>,
+    slot: u8,
+) -> Result<(), RoomError> {
+    edge.quality.start();
+    edge.quality_until = Some(tokio::time::Instant::now() + quality::BUDGET);
+    for index in 0..quality::SAMPLES as u8 {
+        let request = quality::format_probe(quality::Kind::Request, quality::Path::Direct, index);
+        let bytes = encode_arena_signal(&request).map_err(transport_error)?;
+        let sent_at = Instant::now();
+        if edge.send_direct(&bytes).is_ok() {
+            edge.quality
+                .mark_sent(quality::Path::Direct, index, sent_at);
+        }
+        let request = quality::format_probe(quality::Kind::Request, quality::Path::Relay, index);
+        let sent_at = Instant::now();
+        signal(signaling, slot, &request).await?;
+        edge.quality
+            .mark_sent(quality::Path::Relay, index, sent_at);
+    }
+    Ok(())
+}
+
+async fn commit_wan_edge(
+    edge: &mut Edge,
+    signaling: &mut Option<SignalSession>,
+    slot: u8,
+    direct: bool,
+) -> Result<(), RoomError> {
+    edge.quality_until = None;
+    if direct {
+        edge.route = WanRoute::Direct;
+        signal(signaling, slot, "direct").await
+    } else {
+        edge.link = None;
+        edge.route = WanRoute::Relay;
+        signal(signaling, slot, "relay").await
+    }
+}
+
 async fn edge_events(
     edge: &mut Edge,
     signaling: &mut Option<SignalSession>,
     slot: u8,
+    attach_quality: bool,
 ) -> Result<Vec<MeshEvent>, RoomError> {
     let Some(link) = &mut edge.link else {
         return Ok(Vec::new());
@@ -797,7 +866,12 @@ async fn edge_events(
     link.pump().map_err(transport_error)?;
     for ice in link.drain_signals() {
         if edge.route == WanRoute::Connecting {
-            signal(signaling, slot, &ice).await?;
+            let text = if attach_quality {
+                quality::with_answer_quality_v1(&ice)
+            } else {
+                ice
+            };
+            signal(signaling, slot, &text).await?;
         }
     }
     Ok(link.drain_events())
@@ -850,6 +924,7 @@ async fn host(
     let mut committed_route = None;
     let mut authenticated = 0u8;
     loop {
+        let quality_deadline = earliest_quality_deadline(&edges);
         tokio::select! {
             result = &mut dialing, if !dialed => {
                 dialed = true;
@@ -911,16 +986,36 @@ async fn host(
                         edges.insert(slot, Edge::new());
                     } else if let Some(edge) = edges.get_mut(&slot) {
                         if text.starts_with("rtc:") && edge.link.is_some() {
+                            if edge.route == WanRoute::Connecting
+                                && quality::answer_has_quality_v1(&text)
+                            {
+                                edge.quality.mark_capable();
+                            }
                             edge.ice(&text)?;
                         } else if text == "ready" && edge.route == WanRoute::Connecting {
                             edge.remote_open = true;
                         } else if text == "fallback" && edge.route == WanRoute::Connecting {
                             edge.link = None;
+                            edge.quality.abort();
+                            edge.quality_until = None;
+                        } else if let Some(probe) = quality::parse_probe(&text) {
+                            if edge.route == WanRoute::Connecting
+                                && probe.kind == quality::Kind::Answer
+                                && probe.path == quality::Path::Relay
+                            {
+                                edge.quality.on_answer(
+                                    quality::Path::Relay,
+                                    probe.index,
+                                    Instant::now(),
+                                );
+                            }
                         }
                     }
                 }
                 Ok(SignalEvent::Match { slot, payload }) => {
-                    if edges.get(&slot).is_some_and(|edge| edge.route == WanRoute::Relay) {
+                    if edges.get(&slot).is_some_and(|edge| edge.route == WanRoute::Relay)
+                        && quality_signal(&payload).is_none()
+                    {
                         let seat = admission.seat(Address::Wan(slot)).ok_or(RoomError::Protocol)?;
                         publish(output, frame(seat, payload))?;
                     }
@@ -972,8 +1067,11 @@ async fn host(
                 ice_deadline = None;
                 for edge in edges.values_mut().filter(|edge| edge.route == WanRoute::Connecting && !edge.direct_ready()) {
                     edge.link = None;
+                    edge.quality.abort();
+                    edge.quality_until = None;
                 }
             }
+            _ = deadline(quality_deadline) => {}
         }
         if !negotiating && admission.full() {
             negotiating = true;
@@ -1001,21 +1099,43 @@ async fn host(
             continue;
         }
         for (&slot, edge) in &mut edges {
-            for event in edge_events(edge, &mut signaling, slot).await? {
+            for event in edge_events(edge, &mut signaling, slot, false).await? {
                 match event {
                     MeshEvent::Frame {
                         bytes,
                         latest: false,
-                    } if edge.route == WanRoute::Direct => {
-                        let seat = admission
-                            .seat(Address::Wan(slot))
-                            .ok_or(RoomError::Protocol)?;
-                        publish(output, frame(seat, bytes))?;
+                    } => {
+                        if let Some(text) = quality_signal(&bytes) {
+                            if edge.route == WanRoute::Connecting {
+                                if let Some(probe) = quality::parse_probe(&text) {
+                                    if probe.kind == quality::Kind::Answer
+                                        && probe.path == quality::Path::Direct
+                                    {
+                                        edge.quality.on_answer(
+                                            quality::Path::Direct,
+                                            probe.index,
+                                            Instant::now(),
+                                        );
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        if edge.route == WanRoute::Direct {
+                            let seat = admission
+                                .seat(Address::Wan(slot))
+                                .ok_or(RoomError::Protocol)?;
+                            publish(output, frame(seat, bytes))?;
+                        }
                     }
                     MeshEvent::Closed if edge.route == WanRoute::Direct => {
                         return Err(RoomError::Closed)
                     }
-                    MeshEvent::Closed => edge.link = None,
+                    MeshEvent::Closed => {
+                        edge.link = None;
+                        edge.quality.abort();
+                        edge.quality_until = None;
+                    }
                     _ => {}
                 }
             }
@@ -1023,14 +1143,28 @@ async fn host(
                 continue;
             }
             if edge.direct_ready() {
-                edge.route = WanRoute::Direct;
-                signal(&mut signaling, slot, "direct").await?;
+                if relay && edge.quality.capable() {
+                    if !edge.quality.started() {
+                        send_quality_probes(edge, &mut signaling, slot).await?;
+                    }
+                    let expired = edge
+                        .quality_until
+                        .is_some_and(|until| tokio::time::Instant::now() >= until);
+                    if edge.quality.complete() || expired {
+                        let direct = edge.quality.decide(relay);
+                        if !direct && !relay {
+                            return Err(transport_error("no direct room route"));
+                        }
+                        commit_wan_edge(edge, &mut signaling, slot, direct).await?;
+                    }
+                } else {
+                    commit_wan_edge(edge, &mut signaling, slot, true).await?;
+                }
             } else if edge.link.is_none() {
                 if !relay {
                     return Err(transport_error("no direct room route"));
                 }
-                edge.route = WanRoute::Relay;
-                signal(&mut signaling, slot, "relay").await?;
+                commit_wan_edge(edge, &mut signaling, slot, false).await?;
             }
         }
         if edges
@@ -1096,10 +1230,25 @@ async fn guest(
                         edge.route = WanRoute::Relay;
                         publish(output, RoomEvent::Admitted { seat: 0 })?;
                         publish(output, RoomEvent::Route { direct: false })?;
+                    } else if started && edge.route == WanRoute::Connecting {
+                        if let Some(probe) = quality::parse_probe(&text) {
+                            if let Some(answer) =
+                                edge.guest_quality.on_request(probe, quality::Path::Relay)
+                            {
+                                signal(
+                                    &mut signaling,
+                                    0,
+                                    &quality::format_probe(answer.kind, answer.path, answer.index),
+                                )
+                                .await?;
+                            }
+                        }
                     }
                 }
                 SignalEvent::Match { payload, .. } if edge.route == WanRoute::Relay && relay => {
-                    publish(output, frame(0, payload))?;
+                    if quality_signal(&payload).is_none() {
+                        publish(output, frame(0, payload))?;
+                    }
                 }
                 SignalEvent::Closed => return Err(RoomError::Closed),
                 SignalEvent::Failed(error) => return Err(transport_error(error)),
@@ -1116,14 +1265,38 @@ async fn guest(
                 }
             }
         }
-        for event in edge_events(&mut edge, &mut signaling, 0).await? {
+        for event in edge_events(&mut edge, &mut signaling, 0, relay).await? {
             match event {
-                MeshEvent::Open => signal(&mut signaling, 0, "ready").await?,
+                MeshEvent::Open => {
+                    signal(&mut signaling, 0, "ready").await?;
+                }
                 MeshEvent::Frame {
                     bytes,
                     latest: false,
-                } if edge.route == WanRoute::Direct => {
-                    publish(output, frame(0, bytes))?;
+                } => {
+                    if let Some(text) = quality_signal(&bytes) {
+                        if edge.route == WanRoute::Connecting {
+                            if let Some(probe) = quality::parse_probe(&text) {
+                                if let Some(answer) =
+                                    edge.guest_quality.on_request(probe, quality::Path::Direct)
+                                {
+                                    let reply = encode_arena_signal(&quality::format_probe(
+                                        answer.kind,
+                                        answer.path,
+                                        answer.index,
+                                    ))
+                                    .map_err(transport_error)?;
+                                    // A missed echo is a missing sample; the host
+                                    // deadline still decides the edge.
+                                    let _ = edge.send_direct(&reply);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if edge.route == WanRoute::Direct {
+                        publish(output, frame(0, bytes))?;
+                    }
                 }
                 MeshEvent::Closed if edge.route == WanRoute::Direct => {
                     return Err(RoomError::Closed)
@@ -1485,6 +1658,40 @@ mod tests {
         assert_eq!(host_step, guest_step);
         assert_eq!(probe.configured_seats.load(Ordering::Relaxed), 2);
         assert_eq!(probe.matches.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn wan_auto_relay_compares_live_paths_then_plays() {
+        let probe = Arc::new(BrokerProbe::default());
+        let broker = TestBroker::with_probe(None, probe.clone()).await;
+        let invite = invitation(2);
+        let mut host = Player::launch(
+            CascadeRoom::create(
+                invite.clone(),
+                RoomPolicy::Auto,
+                Vec::new(),
+                Some(wan(&broker, &invite, IceConfig::lan())),
+            )
+            .unwrap(),
+        );
+        tokio::time::timeout(Duration::from_secs(5), probe.registered.notified())
+            .await
+            .unwrap();
+        let wan = wan(&broker, &invite, IceConfig::lan());
+        let mut guest = Player::launch(
+            CascadeRoom::join(invite, RoomPolicy::Auto, Vec::new(), Some(wan), None).unwrap(),
+        );
+        let (host_seat, host_direct, host_step) = host.step(6).await;
+        let (guest_seat, guest_direct, guest_step) = guest.step(6).await;
+        assert_eq!((host_seat, guest_seat), (0, 1));
+        assert_eq!(host_direct, guest_direct);
+        assert_eq!(host_step, guest_step);
+        if host_direct {
+            assert_eq!(probe.matches.load(Ordering::Relaxed), 0);
+        } else {
+            assert!(probe.matches.load(Ordering::Relaxed) > 0);
+        }
+        assert!(probe.signals.load(Ordering::Relaxed) > 0);
     }
 
     #[tokio::test]

@@ -8,6 +8,59 @@ import {WireCodec,PROTOBUF} from './match-v1.js'
 const utf8=new TextEncoder()
 const noop=()=>{}
 const uuid=/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/
+const QUALITY_SAMPLES=3
+const QUALITY_BUDGET=1000
+const QUALITY_MISSING=100
+const QUALITY_MARGIN=25
+function monoMs(){
+  return typeof performance==='object'&&typeof performance.now==='function'?performance.now():Date.now()
+}
+function isQualityText(text){return typeof text==='string'&&text.startsWith('quality:')}
+function parseProbe(text){
+  if(!isQualityText(text))return null
+  const parts=text.slice(8).split(':')
+  if(parts.length!==3)return null
+  const kind=parts[0]==='q'||parts[0]==='a'?parts[0]:null
+  const path=parts[1]==='d'||parts[1]==='r'?parts[1]:null
+  if(!kind||!path||parts[2].length!==1)return null
+  const index=parts[2].charCodeAt(0)-48
+  if(index<0||index>=QUALITY_SAMPLES)return null
+  return {kind,path,index}
+}
+function formatProbe(kind,path,index){return 'quality:'+kind+':'+path+':'+index}
+function qualityScore(samples){
+  const values=[]
+  for(const sample of samples)if(sample!=null)values.push(sample)
+  if(!values.length)return Infinity
+  values.sort((a,b)=>a-b)
+  const median=values[values.length>>1]
+  const spread=Math.floor((values[values.length-1]-values[0])/2)
+  return median+spread+QUALITY_MISSING*(QUALITY_SAMPLES-values.length)
+}
+function preferDirect(direct,relay,relayAllowed){
+  if(!relayAllowed)return true
+  let relayCount=0
+  for(const sample of relay)if(sample!=null)relayCount++
+  if(relayCount<2)return true
+  const relayScore=qualityScore(relay)
+  const directScore=qualityScore(direct)
+  if(relayScore===Infinity)return true
+  if(directScore===Infinity)return false
+  return relayScore+QUALITY_MARGIN>=directScore
+}
+function rtcPayload(text){
+  return JSON.parse(text.slice(4))
+}
+function blankEdge(extra){
+  return {
+    hello:null,relay:false,route:'waiting',rtc:null,localReady:false,remoteReady:false,
+    qualityCapable:false,qualityStarted:false,qualityDecided:false,qualityTimer:null,
+    qualitySent:{d:[null,null,null],r:[null,null,null]},
+    qualityRtt:{d:[null,null,null],r:[null,null,null]},
+    qualityEcho:{d:[false,false,false],r:[false,false,false]},
+    ...extra
+  }
+}
 export function connectRoom({url,count,room,ticket,release,creator=false,iceServers=[],onRoute=noop,allowRelay}){
   const target=new URL(url)
   if((target.protocol!=='wss:' && !(target.protocol==='ws:' && target.hostname==='127.0.0.1'))||
@@ -34,6 +87,18 @@ export function connectRoom({url,count,room,ticket,release,creator=false,iceServ
     close:finish
   }
   const registration=setTimeout(finish,12000)
+  function qualityFrame(text){return wire.encode({type:'signal',signal:text})}
+  function signalFramePrefix(bytes){
+    return bytes.byteLength>=2&&bytes[0]===0x08&&bytes[1]===8
+  }
+  function qualityText(bytes){
+    if(!signalFramePrefix(bytes))return null
+    try{
+      const message=wire.decode(bytes)
+      if(message.type==='signal'&&isQualityText(message.signal))return message.signal
+    }catch{}
+    return null
+  }
   function finish(){
     if(socket.readyState===3)return
     socket.readyState=3
@@ -43,6 +108,7 @@ export function connectRoom({url,count,room,ticket,release,creator=false,iceServ
     rtc?.close()
     for(const edge of edges.values()){
       clearTimeout(edge.timer)
+      clearTimeout(edge.qualityTimer)
       edge.rtc?.close()
     }
     host?.stop()
@@ -93,6 +159,8 @@ export function connectRoom({url,count,room,ticket,release,creator=false,iceServ
     const edge=edges.get(id)
     if(edge){
       clearTimeout(edge.timer)
+      clearTimeout(edge.qualityTimer)
+      edge.qualityTimer=null
       edge.route='closed'
       edge.rtc?.close()
       edges.delete(id)
@@ -120,6 +188,8 @@ export function connectRoom({url,count,room,ticket,release,creator=false,iceServ
       const edge=edges.get(id)
       if(!edge||edge.route!=='negotiating')return
       clearTimeout(edge.timer)
+      clearTimeout(edge.qualityTimer)
+      edge.qualityTimer=null
       if(!creator)clearTimeout(timer)
       edge.route=mode
       if(mode==='direct'&&!creator)detached=true
@@ -166,6 +236,8 @@ export function connectRoom({url,count,room,ticket,release,creator=false,iceServ
         return creator?dropSlot(id):finish()
       }
       if(edge.route!=='negotiating')return
+      clearTimeout(edge.qualityTimer)
+      edge.qualityTimer=null
       if(!relayOk())return finish()
       if(creator)commit('relay',id)
       else signal('fallback',id)
@@ -175,6 +247,76 @@ export function connectRoom({url,count,room,ticket,release,creator=false,iceServ
     if(phase!=='negotiating')return
     if(creator)commit('relay')
     else signal('fallback')
+  }
+  function echoes(edge){
+    let n=0
+    for(const path of ['d','r'])for(const sample of edge.qualityRtt[path])if(sample!=null)n++
+    return n
+  }
+  function decideQuality(id){
+    const edge=edges.get(id)
+    if(!edge||edge.route!=='negotiating'||!edge.qualityStarted||edge.qualityDecided)return
+    edge.qualityDecided=true
+    clearTimeout(edge.qualityTimer)
+    edge.qualityTimer=null
+    commit(preferDirect(edge.qualityRtt.d,edge.qualityRtt.r,relayOk())?'direct':'relay',id)
+  }
+  function maybeDecide(id){
+    const edge=edges.get(id)
+    if(!edge||!edge.qualityStarted||edge.qualityDecided)return
+    if(echoes(edge)===QUALITY_SAMPLES*2)decideQuality(id)
+  }
+  function startQuality(id){
+    const edge=edges.get(id)
+    if(!edge||edge.qualityStarted||edge.qualityDecided||edge.route!=='negotiating')return
+    edge.qualityStarted=true
+    edge.qualityTimer=setTimeout(()=>decideQuality(id),QUALITY_BUDGET)
+    for(let index=0;index<QUALITY_SAMPLES;index++){
+      const direct=formatProbe('q','d',index)
+      edge.qualitySent.d[index]=monoMs()
+      if(edge.rtc?.send(qualityFrame(direct))!==true)edge.qualitySent.d[index]=null
+      const relay=formatProbe('q','r',index)
+      edge.qualitySent.r[index]=monoMs()
+      signal(relay,id)
+    }
+    maybeDecide(id)
+  }
+  function hostReady(id){
+    const edge=edges.get(id)
+    if(!edge||edge.route!=='negotiating'||!edge.localReady||!edge.remoteReady)return
+    if(relayOk()&&edge.qualityCapable)startQuality(id)
+    else commit('direct',id)
+  }
+  function noteAnswer(edge,path,index){
+    if(!edge.qualityStarted||edge.qualityDecided)return
+    if(edge.qualityRtt[path][index]!=null)return
+    const sent=edge.qualitySent[path][index]
+    if(sent==null)return
+    const dt=monoMs()-sent
+    edge.qualityRtt[path][index]=!Number.isFinite(dt)||dt<0?0:Math.min(0xffffffff,Math.floor(dt))
+  }
+  function guestEcho(edge,text,source,id){
+    const probe=parseProbe(text)
+    if(!probe||probe.kind!=='q'||probe.path!==source)return true
+    if(edge.qualityEcho[source][probe.index])return true
+    edge.qualityEcho[source][probe.index]=true
+    const answer=formatProbe('a',probe.path,probe.index)
+    if(source==='d')edge.rtc?.send(qualityFrame(answer))
+    else signal(answer,id)
+    return true
+  }
+  function takeQuality(edge,text,source,id){
+    if(!isQualityText(text))return false
+    if(edge.route!=='negotiating')return true
+    if(creator){
+      const probe=parseProbe(text)
+      if(probe&&probe.kind==='a'&&probe.path===source){
+        noteAnswer(edge,source,probe.index)
+        maybeDecide(id)
+      }
+      return true
+    }
+    return guestEcho(edge,text,source,id)
   }
   function negotiate(id=slot){
     if(cascade){
@@ -186,13 +328,21 @@ export function connectRoom({url,count,room,ticket,release,creator=false,iceServ
       try{
         edge.rtc=createPeerLink({initiator:creator,iceServers,relayOnly:false,
           authorize:()=>edge.route==='negotiating'||edge.route==='direct',
-          signal:body=>{if(edge.route==='negotiating')signal('rtc:'+JSON.stringify(body),id)},
+          signal:body=>{
+            if(edge.route!=='negotiating')return
+            const payload=!creator&&relayOk()&&body?.description?.type==='answer'
+              ?{...body,qualityV1:true}
+              :body
+            signal('rtc:'+JSON.stringify(payload),id)
+          },
           onOpen(){
             edge.localReady=true
             if(!creator)signal('ready',id)
-            else if(edge.remoteReady)commit('direct',id)
+            else hostReady(id)
           },
           onFrame(bytes){
+            const text=qualityText(bytes)
+            if(text)return takeQuality(edge,text,'d',id)
             if(edge.route!=='direct')return finish()
             if(creator){
               if(phase==='direct'&&!disconnected)channel.close()
@@ -274,11 +424,14 @@ export function connectRoom({url,count,room,ticket,release,creator=false,iceServ
       if(edge.route==='direct'||edge.route==='relay')return
       if(edge.route!=='negotiating')return finish()
       if(text.startsWith('rtc:')){
-        edge.rtc?.receive(JSON.parse(text.slice(4))).catch(()=>fallback(id))
+        const body=rtcPayload(text)
+        if(body?.qualityV1===true&&body?.description?.type==='answer')edge.qualityCapable=true
+        edge.rtc?.receive(body).catch(()=>fallback(id))
       }else if(text==='ready'){
         edge.remoteReady=true
-        if(edge.localReady)commit('direct',id)
+        hostReady(id)
       }else if(text==='fallback')fallback(id)
+      else if(takeQuality(edge,text,'r',id)){}
       else finish()
       return
     }
@@ -302,12 +455,13 @@ export function connectRoom({url,count,room,ticket,release,creator=false,iceServ
     if(edge.route==='direct'||edge.route==='relay')return
     if(edge.route!=='negotiating')return finish()
     if(text.startsWith('rtc:')){
-      edge.rtc?.receive(JSON.parse(text.slice(4))).catch(()=>fallback(slot))
+      edge.rtc?.receive(rtcPayload(text)).catch(()=>fallback(slot))
     }else if(text==='direct'&&edge.localReady)commit('direct',slot)
     else if(text==='relay'){
       if(!roomRelay)return finish()
       commit('relay',slot)
-    }else finish()
+    }else if(takeQuality(edge,text,'r',slot)){}
+    else finish()
   }
   channel.onopen=()=>{
     if(channel.protocol!==PROTOBUF||!route(creator?1:2,0,utf8.encode(count+'.'+ticket)))finish()
@@ -334,11 +488,10 @@ export function connectRoom({url,count,room,ticket,release,creator=false,iceServ
         slot=id
         if(cascade){
           if(creator){
-            edges.set(id,{hello:null,relay:false,route:'waiting',rtc:null,localReady:false,remoteReady:false})
+            edges.set(id,blankEdge({}))
             return
           }
-          edges.set(id,{hello:allowRelay===true?'auto-relay':'direct',relay:allowRelay===true,
-            route:'waiting',rtc:null,localReady:false,remoteReady:false})
+          edges.set(id,blankEdge({hello:allowRelay===true?'auto-relay':'direct',relay:allowRelay===true}))
           signal(allowRelay===true?'cascade:hello:auto-relay':'cascade:hello:direct',id)
           return
         }

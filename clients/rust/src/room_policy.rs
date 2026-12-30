@@ -15,6 +15,8 @@
 //! [`RoomPolicy::DirectOnly`] fails closed. Route, owner, and trust stay
 //! separate: selecting Arena or a relay never silently marks a match ranked.
 
+pub mod tournament;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -295,6 +297,9 @@ pub enum PolicyError {
     NoPermittedRoute,
     StaleGeneration,
     InvalidGeneration,
+    TournamentRequiresServer,
+    TournamentDowngradeForbidden,
+    TournamentAwardServerOnly,
 }
 
 impl fmt::Display for PolicyError {
@@ -313,6 +318,13 @@ impl fmt::Display for PolicyError {
             Self::NoPermittedRoute => "no permitted route",
             Self::StaleGeneration => "stale generation",
             Self::InvalidGeneration => "invalid generation",
+            Self::TournamentRequiresServer => {
+                "tournament matches require an authenticated Arena server policy"
+            }
+            Self::TournamentDowngradeForbidden => {
+                "tournament matches cannot be downgraded or unranked"
+            }
+            Self::TournamentAwardServerOnly => "tournament awards are server-controlled only",
         })
     }
 }
@@ -386,6 +398,7 @@ pub struct RoomPolicyEngine {
     route: RouteState,
     owner: OwnerState,
     trust: TrustState,
+    tournament_mode: Option<tournament::TournamentMode>,
 }
 
 impl RoomPolicyEngine {
@@ -411,7 +424,49 @@ impl RoomPolicyEngine {
                 ranked,
                 rewards: false,
             },
+            tournament_mode: None,
         })
+    }
+
+    /// Create a server-controlled tournament policy engine.
+    ///
+    /// Forces [`RoomPolicy::ServerOnly`], ranked trust without client awards,
+    /// no direct signaling, no peer or relay fallback, and authenticated
+    /// available [`CandidateKind::Arena`] routes only.
+    pub fn tournament(
+        count: u8,
+        mode: tournament::TournamentMode,
+    ) -> Result<Self, PolicyError> {
+        let count = validate_seat_count(count)?;
+        let mut members = BTreeMap::new();
+        members.insert(0, RoomPolicy::ServerOnly);
+        Ok(Self {
+            count,
+            local: RoomPolicy::ServerOnly,
+            members,
+            ranked: true,
+            generation: 1,
+            candidates: BTreeMap::new(),
+            failed_ids: BTreeSet::new(),
+            permission: SignalingPermission::Denied,
+            permitted_seats: BTreeSet::new(),
+            candidates_settled: false,
+            route: RouteState::idle(),
+            owner: OwnerState::idle(),
+            trust: TrustState {
+                ranked: true,
+                rewards: false,
+            },
+            tournament_mode: Some(mode),
+        })
+    }
+
+    pub fn is_tournament(&self) -> bool {
+        self.tournament_mode.is_some()
+    }
+
+    pub fn tournament_mode(&self) -> Option<tournament::TournamentMode> {
+        self.tournament_mode
     }
 
     pub fn local_policy(&self) -> RoomPolicy {
@@ -444,6 +499,9 @@ impl RoomPolicyEngine {
     }
 
     pub fn effective_policy(&self) -> Result<RoomPolicy, PolicyError> {
+        if self.tournament_mode.is_some() {
+            return Ok(RoomPolicy::ServerOnly);
+        }
         let members: Vec<RoomPolicy> = self.members.values().copied().collect();
         let negotiated = negotiate_member_policies(&members)?;
         if self.ranked && negotiated == RoomPolicy::DirectOnly {
@@ -490,6 +548,9 @@ impl RoomPolicyEngine {
     /// Explicit ranked grant. Route changes never call this.
     pub fn set_ranked(&mut self, ranked: bool, generation: u64) -> Result<(), PolicyError> {
         self.check_generation(generation)?;
+        if self.tournament_mode.is_some() && !ranked {
+            return Err(PolicyError::TournamentDowngradeForbidden);
+        }
         if ranked {
             validate_policy_for_trust(self.effective_policy()?, true)?;
         }
@@ -505,6 +566,9 @@ impl RoomPolicyEngine {
     /// Explicit reward grant. Selecting a server route does not set this.
     pub fn set_rewards(&mut self, rewards: bool, generation: u64) -> Result<(), PolicyError> {
         self.check_generation(generation)?;
+        if self.tournament_mode.is_some() && rewards {
+            return Err(PolicyError::TournamentAwardServerOnly);
+        }
         if rewards && !self.trust.ranked {
             return Err(PolicyError::RankedRequiresServer);
         }
@@ -562,6 +626,9 @@ impl RoomPolicyEngine {
                 self.check_generation(generation)?;
                 if seat >= self.count {
                     return Err(PolicyError::InvalidSeat);
+                }
+                if self.tournament_mode.is_some() && policy != RoomPolicy::ServerOnly {
+                    return Err(PolicyError::TournamentDowngradeForbidden);
                 }
                 validate_policy_for_trust(policy, self.ranked)?;
                 self.members.insert(seat, policy);
