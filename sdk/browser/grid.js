@@ -122,6 +122,7 @@ function ownedPair(seat, other, tick, count) {
 }
 
 const RISK = /^risk:([0-9]+):([0-9]+)$/;
+const PREVIEW = /^preview:(0|[1-9][0-9]*):(-?(?:0|[1-9][0-9]*)):(-?(?:0|[1-9][0-9]*)):(0|[1-9][0-9]*)$/;
 
 function parseRisk(signal) {
   const match = typeof signal === "string" ? RISK.exec(signal) : null;
@@ -132,12 +133,32 @@ function parseRisk(signal) {
   return { other, ms };
 }
 
+function parsePreview(signal) {
+  const match = typeof signal === "string" ? PREVIEW.exec(signal) : null;
+  if (!match) return null;
+  const seq = Number(match[1]), steer = Number(match[2]), gas = Number(match[3]), brake = Number(match[4]);
+  if (String(seq) !== match[1] || String(steer) !== match[2] || String(gas) !== match[3] || String(brake) !== match[4])
+    return null;
+  if (!Number.isSafeInteger(seq) || seq < 1 || !axis(steer, -1000, 1000) || !axis(gas, -1000, 1000) ||
+      !axis(brake, 0, 1000))
+    return null;
+  return { seq, steer, gas, brake };
+}
+
+function previewSignal(seq, input) {
+  return "preview:" + seq + ":" + input.steer + ":" + input.gas + ":" + input.brake;
+}
+
+function sameDriving(a, b) {
+  return a && b && a.steer === b.steer && a.gas === b.gas && a.brake === b.brake;
+}
+
 function validRiskMs(ms) {
   return Number.isSafeInteger(ms) && ms >= 0;
 }
 
 export function connectGrid({
-  wsUrl, ticket, matchId, release, count, onSeat, onStep, onRisk, onClose,
+  wsUrl, ticket, matchId, release, count, onSeat, onStep, onRisk, onPreview, onClose,
   standalone=false, measureCost, cursor=0, direct=false, iceServers=[], relayOnly=false, onRoute, onDesync, onHost, onAutonomous, scheduler, recovery, allowBranches=false,
   socketFactory,
 } = {}) {
@@ -161,6 +182,7 @@ export function connectGrid({
   let socket, deadline, ended = false, loaded = false, sentReady = false, bound = false;
   let seat, frontier = 0, tick = 0, seq = 0, nextSeq = 1, applied = 0, acked = 0;
   let local, sentLocal, replaying = false, riskTick = 0;
+  let previewSeq = [], previewDrive = [], ownerPreviewSeq = 0;
   const sentRisk = new Set();
   if (!Number.isSafeInteger(cursor) || cursor<0 || cursor>108000) throw TypeError("Invalid cursor");
   let consent = direct === true && typeof globalThis.RTCPeerConnection==="function";
@@ -211,6 +233,9 @@ export function connectGrid({
         history.clear();
         digests.clear();
         journal.clear();
+        previewSeq=Array(count).fill(0);
+        previewDrive=Array(count).fill(null);
+        ownerPreviewSeq=0;
         mask=0;
         owner=undefined;
         usePeer=false;
@@ -405,12 +430,23 @@ export function connectGrid({
       early.push([from,bytes,latest]);
       return;
     }
+    // Peer schema is a reliable handshake only. Never bind it to the Arena codec.
+    if (msg.type==="schema") {
+      if (latest || msg.matchId!==matchId+"/"+generation || msg.release!==release || !sameSchema(msg.wireSchema))
+        return;
+      return;
+    }
     if (msg.matchId!==matchId+"/"+generation) {
       if (frozen && msg.matchId===matchId+"/"+(generation+1) && !latest && early.length<90)
         early.push([from,bytes,latest]);
       return;
     }
     if (!latest && msg.type==="signal") {
+      if (typeof msg.signal==="string" && msg.signal.startsWith("preview:")) {
+        // Native owners may emit the same hint on the reliable path.
+        if (frozen || (seat!==owner ? from!==owner : msg.seat!==from || from===owner)) return;
+        return receivePreview(msg, from, true);
+      }
       if (msg.signal?.startsWith("key:")) {
         if (!autonomous && validRecovery() && from<seat && /^key:[a-f0-9]{64}$/.test(msg.signal)) {
           keys[from]=msg.signal.slice(4);
@@ -422,6 +458,10 @@ export function connectGrid({
     }
     if (frozen || (seat!==owner && from!==owner)) return;
     if (latest) {
+      if (msg.type==="signal" && typeof msg.signal==="string" && msg.signal.startsWith("preview:")) {
+        if (seat!==owner ? from!==owner : msg.seat!==from || from===owner) return;
+        return receivePreview(msg, from, true);
+      }
       if (msg.type!=="signal" || !parseRisk(msg.signal) || !validSeat(msg.seat,count) ||
           (seat===owner ? msg.seat!==from : from!==owner) ||
           !Number.isSafeInteger(msg.tick) || Math.abs(msg.tick-tick)>90 ||
@@ -432,6 +472,7 @@ export function connectGrid({
     if (seat===owner) {
       if (msg.type!=="input" || msg.seq!==remoteSeq[from]+1 || !validInput(msg.payload)) return interrupt("lost");
       remoteSeq[from]=msg.seq;
+      hintAccepted(from, msg.seq, msg.payload);
       hold(from,msg.payload);
     } else {
       if (from!==owner || msg.type!=="state" || msg.tick!==tick+1 || msg.seq!==msg.tick ||
@@ -441,6 +482,60 @@ export function connectGrid({
   }
   function hold(index,input) {
     held.splice(4*index,4,input.steer,input.gas,input.brake,input.hand);
+  }
+  function resetPreview() {
+    previewSeq=Array(count).fill(0);
+    previewDrive=Array(count).fill(null);
+    ownerPreviewSeq=0;
+  }
+  function notePreview(from, seq, hintTick, axes) {
+    if (!validSeat(from, count) || from === seat || !live() || replaying || frozen) return false;
+    if (!Number.isSafeInteger(seq) || seq < 1 || seq <= (previewSeq[from] || 0)) return false;
+    if (!Number.isSafeInteger(hintTick) || hintTick !== tick + 1) return false;
+    previewSeq[from] = seq;
+    const driving = { steer: axes[0], gas: axes[1], brake: axes[2] };
+    if (sameDriving(previewDrive[from] || { steer: 0, gas: 0, brake: 0 }, driving)) return false;
+    previewDrive[from] = driving;
+    try { onPreview?.({ seat: from, tick: hintTick, seq, axes: [axes[0], axes[1], axes[2], 0] }); }
+    catch {}
+    return true;
+  }
+  function receivePreview(message, from, peer) {
+    const parsed = parsePreview(message.signal);
+    if (!parsed || !validSeat(message.seat, count) || message.seat === seat) return;
+    if (peer) {
+      const expected = cascadeMesh ? matchId : matchId + "/" + generation;
+      // Cascade codecs bound to the Arena match omit that matchId on the wire.
+      if (cascadeMesh ? (message.matchId != null && message.matchId !== expected) : message.matchId !== expected)
+        return;
+      if (seat === owner) {
+        if (from !== message.seat || from === owner) return;
+      } else if (from !== owner) return;
+    } else if (usePeer || message.matchId !== matchId) return;
+    if (!notePreview(message.seat, parsed.seq, message.tick, [parsed.steer, parsed.gas, parsed.brake])) return;
+    if (peer && seat === owner)
+      transmit(targets().filter((i) => i !== from), message, true);
+  }
+  function hintAccepted(from, seq, input) {
+    if (!input || !validSeat(from, count) || from === seat) return;
+    const hintTick = tick + 1;
+    if (!notePreview(from, seq, hintTick, [input.steer, input.gas, input.brake])) return;
+    if (seat === owner && usePeer && !frozen)
+      transmit(targets().filter((i) => i !== from), {
+        type: "signal", seat: from, tick: hintTick, signal: previewSignal(seq, input),
+      }, true);
+  }
+  function emitLocalPreview(seq) {
+    if (!local || !live() || frozen || replaying) return;
+    if (sentLocal && sameDriving(local, sentLocal)) return;
+    if (!Number.isSafeInteger(seq) || seq < 1) return;
+    const signal = previewSignal(seq, local);
+    const hintTick = tick + 1;
+    if (usePeer) {
+      const packet = { type: "signal", seat, tick: hintTick, signal };
+      if (seat === owner) transmit(targets(), packet, true);
+      else transmit([owner], packet, true);
+    }
   }
   function closeAdmission() {
     const previous=socket;
@@ -462,6 +557,7 @@ export function connectGrid({
       if (!usePeer) bootstrapInputs.set(from,{seq,input});
       else if (generation===1 && seq>remoteSeq[from]) {
         remoteSeq[from]=seq;
+        hintAccepted(from, seq, input);
         hold(from,input);
       }
       return;
@@ -505,14 +601,16 @@ export function connectGrid({
         inputSeq=0;
         remoteSeq=Array(count).fill(0);
         held=history.get(tick)?.slice() ?? Array(4*count).fill(0);
+        sentLocal=undefined;
+        resetPreview();
         if (seat===0 && generation===1) {
           for (const [from,{seq,input}] of bootstrapInputs) {
             remoteSeq[from]=seq;
+            hintAccepted(from, seq, input);
             hold(from,input);
           }
         }
         bootstrapInputs.clear();
-        sentLocal=undefined;
         onHost?.({seat:owner,generation,tick});
         onRoute?.("direct");
         flushInput();
@@ -527,6 +625,18 @@ export function connectGrid({
       frame(from,packet,latest) {
         if (ended || !usePeer || frozen || !(mask&(1<<from)) ||
             (packet.matchId!=null && packet.matchId!==matchId)) return;
+        if (packet.type==="schema") {
+          // Peer schema is a reliable handshake only. Never bind it to the Arena codec.
+          if (latest || packet.matchId!==matchId || packet.release!==release || !sameSchema(packet.wireSchema))
+            return;
+          return;
+        }
+        if (packet.type==="signal" && typeof packet.signal==="string" && packet.signal.startsWith("preview:")) {
+          // Native owners may emit the same hint on the reliable cascade path.
+          if (packet.matchId!=null && packet.matchId!==matchId) return;
+          if (seat!==owner ? from!==owner : packet.seat!==from || from===owner) return;
+          return receivePreview(packet, from, true);
+        }
         if (latest) {
           const parsed=parseRisk(packet.signal);
           if (packet.type!=="signal" || !parsed || !validSeat(packet.seat,count) ||
@@ -544,6 +654,7 @@ export function connectGrid({
             if (packet.seq<=remoteSeq[from]) return;
           } else if (packet.seq!==remoteSeq[from]+1) return abort();
           remoteSeq[from]=packet.seq;
+          hintAccepted(from, packet.seq, packet.payload);
           hold(from,packet.payload);
         } else if (seat!==owner && from===owner && packet.type==="state") {
           if (tick-applied>=90 || packet.tick>108000) return abort();
@@ -601,6 +712,7 @@ export function connectGrid({
     held=history.get(tick)?.slice() ?? Array(4*count).fill(0);
     for(let i=0;i<count;i++) if (!(mask&(1<<i))) held.splice(i*4,4,...ABSENT_AXES);
     sentLocal=undefined;
+    resetPreview();
     activateSurvival();
     if (!autonomous && validRecovery()) {
       for(const i of targets()) if (seat<i) {
@@ -661,8 +773,13 @@ export function connectGrid({
     if (ended || (autonomous && !mask) || !live() || !local || sameInput(local, sentLocal)) return;
     if (frozen) return;
     if (usePeer) {
-      if (seat===owner) hold(seat,local);
-      else if (!transmit([owner],{type:"input",seq:++inputSeq,payload:local})) return;
+      if (seat===owner) {
+        if (!sentLocal || !sameDriving(local, sentLocal)) emitLocalPreview(++ownerPreviewSeq);
+        hold(seat,local);
+      } else {
+        emitLocalPreview(inputSeq+1);
+        if (!transmit([owner],{type:"input",seq:++inputSeq,payload:local})) return;
+      }
       sentLocal=copyInput(local);
       return;
     }
@@ -806,6 +923,7 @@ export function connectGrid({
         stopPeer();
         frozen=false;
         sentLocal=undefined;
+        resetPreview();
         onRoute?.("relay");
         flushInput();
         return;
@@ -819,6 +937,8 @@ export function connectGrid({
       }
       if (typeof message.signal === "string" && message.signal.startsWith("risk:"))
         return applyRisk(message);
+      if (typeof message.signal === "string" && message.signal.startsWith("preview:"))
+        return receivePreview(message, undefined, false);
       return abort();
     }
     if (message.type === "state") {

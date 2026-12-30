@@ -51,6 +51,12 @@ function preferDirect(direct,relay,relayAllowed){
 function rtcPayload(text){
   return JSON.parse(text.slice(4))
 }
+function helloVerdict(id,count,began,edge,code){
+  if(!id||id>=count||!edge)return 'reject'
+  if(edge.hello)return 'duplicate'
+  if(began||(code!=='direct'&&code!=='auto'&&code!=='auto-relay'))return 'reject'
+  return 'accept'
+}
 function blankEdge(extra){
   return {
     hello:null,relay:false,route:'waiting',rtc:null,localReady:false,remoteReady:false,
@@ -389,7 +395,7 @@ export function connectRoom({url,count,room,ticket,release,creator=false,iceServ
     const start=roomRelay?'cascade:start:auto-relay':'cascade:start:direct'
     phase='negotiating'
     timer=setTimeout(hostFallback,6500)
-    for(const id of edges.keys()){
+    for(let id=1;id<count;id++){
       signal(start,id)
       negotiate(id)
     }
@@ -414,9 +420,20 @@ export function connectRoom({url,count,room,ticket,release,creator=false,iceServ
       const edge=edges.get(id)
       if(!edge)return finish()
       if(text.startsWith('cascade:hello:')){
-        if(began||edge.hello)return
         const code=text.slice(14)
-        if(code!=='direct'&&code!=='auto'&&code!=='auto-relay')return finish()
+        const verdict=helloVerdict(id,count,began,edge,code)
+        if(verdict==='duplicate'){
+          beginCascade()
+          return
+        }
+        if(verdict!=='accept'){
+          if(began){
+            dropSlot(id)
+            if(!detached)route(6,id)
+            return
+          }
+          return finish()
+        }
         edge.hello=code
         edge.relay=code==='auto-relay'
         return beginCascade()
@@ -426,7 +443,11 @@ export function connectRoom({url,count,room,ticket,release,creator=false,iceServ
       if(text.startsWith('rtc:')){
         const body=rtcPayload(text)
         if(body?.qualityV1===true&&body?.description?.type==='answer')edge.qualityCapable=true
-        edge.rtc?.receive(body).catch(()=>fallback(id))
+        edge.rtc?.receive(body).catch(err=>{
+          const message=err&&String(err.message||err)
+          if(message&&message.includes('overflow'))return finish()
+          fallback(id)
+        })
       }else if(text==='ready'){
         edge.remoteReady=true
         hostReady(id)
@@ -485,6 +506,10 @@ export function connectRoom({url,count,room,ticket,release,creator=false,iceServ
       if(!id||id>=count||(!creator&&slot&&slot!==id))return finish()
       if(kind===3){
         if((creator&&!host)||peers.has(id)||edges.has(id)||(!creator&&slot))return finish()
+        if(cascade&&creator&&began){
+          if(!detached)route(6,id)
+          return
+        }
         slot=id
         if(cascade){
           if(creator){

@@ -16,12 +16,12 @@ use crate::{
     room_policy::{negotiate_member_policies, RoomPolicy},
     room_signal::{decode_arena_signal, encode_arena_signal, SignalEvent, SignalSession},
     room_transport::{
-        Encoding, IceConfig, RoomConfig, RoomMode, MAX_SEATS, SIGNAL_QUEUE,
+        Encoding, IceConfig, RoomConfig, RoomMode, MAX_SEATS, PENDING_QUEUE, SIGNAL_QUEUE,
     },
     rooms::{LanConfig, LanHostEvent, LanHostPeerId},
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     future::pending,
     net::{SocketAddr, SocketAddrV4},
     num::NonZeroU16,
@@ -41,6 +41,10 @@ const CASCADE_COMMAND_QUEUE: usize = SIGNAL_QUEUE * MAX_SEATS as usize;
 /// One admitted LAN/WAN seat can receive a full-room ICE fanout before the
 /// driver drains. Bound the inbound event queue to the same mesh burst.
 const CASCADE_INBOUND_QUEUE: usize = SIGNAL_QUEUE * MAX_SEATS as usize;
+/// Per current_thread turn, host/guest ICE servicing yields back to inbound
+/// SignalEvent and command arms. Sized under [`PENDING_QUEUE`] so a burst
+/// cannot hide hellos; this does not lengthen [`ADMISSION_TIMEOUT`].
+const EDGE_SERVICE_BUDGET: usize = PENDING_QUEUE / 2;
 
 /// Caller-configured WAN signaling service. The URL comes from trusted product
 /// configuration. An invitation cannot supply or override the relay policy.
@@ -381,6 +385,10 @@ impl Roster {
             .map(|index| index as u8 + 1)
     }
 
+    fn seated(&self, address: Address) -> bool {
+        self.seat(address).is_some()
+    }
+
     fn admit(&mut self, address: Address, consent: Consent) -> Option<u8> {
         if self.seat(address).is_some() {
             return None;
@@ -409,6 +417,64 @@ impl Roster {
                 .iter()
                 .all(|member| !matches!(member.address, Address::Wan(_)) || member.consent.relay))
     }
+}
+
+/// Browser rendezvous starts only after `cascade:hello:*` on every broker
+/// slot `1..count-1`. Native mixed rooms still start from a full roster so
+/// LAN seats count; seated WAN members must already have an edge.
+fn cascade_ready_to_negotiate(
+    count: u8,
+    admission: &Roster,
+    edges: &BTreeMap<u8, Edge>,
+) -> bool {
+    if !admission.full() {
+        return false;
+    }
+    let seated_wan_ready = admission.iter().all(|member| match member.address {
+        Address::Wan(slot) => edges.contains_key(&slot),
+        Address::Lan(_, _) => true,
+    });
+    if !seated_wan_ready {
+        return false;
+    }
+    let wan_only = admission
+        .iter()
+        .all(|member| matches!(member.address, Address::Wan(_)));
+    if wan_only {
+        (1..count).all(|slot| edges.contains_key(&slot) && admission.seated(Address::Wan(slot)))
+    } else {
+        true
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HelloVerdict {
+    Accept,
+    Duplicate,
+    Reject,
+}
+
+/// Classify a `cascade:hello:*` from a broker slot. Duplicate or already
+/// seated hellos are ignored. Negotiating, invalid, excess, and post-seal
+/// hellos are rejected. Slow or reordered first hellos stay admissible.
+fn wan_hello_verdict(
+    count: u8,
+    slot: u8,
+    negotiating: bool,
+    duplicate: bool,
+    consent_ok: bool,
+    roster_full: bool,
+) -> HelloVerdict {
+    if slot == 0 || slot >= count {
+        return HelloVerdict::Reject;
+    }
+    if duplicate {
+        return HelloVerdict::Duplicate;
+    }
+    if negotiating || !consent_ok || roster_full {
+        return HelloVerdict::Reject;
+    }
+    HelloVerdict::Accept
 }
 
 async fn run(
@@ -699,6 +765,10 @@ struct Edge {
     quality: quality::HostCompare,
     guest_quality: quality::GuestEcho,
     quality_until: Option<tokio::time::Instant>,
+    /// Outbound ICE waiting to signal. Capped at [`CASCADE_INBOUND_QUEUE`].
+    pending_ice: VecDeque<String>,
+    /// Mesh events waiting to apply. Capped at [`CASCADE_INBOUND_QUEUE`].
+    pending_events: VecDeque<MeshEvent>,
 }
 
 impl Edge {
@@ -710,7 +780,29 @@ impl Edge {
             quality: quality::HostCompare::default(),
             guest_quality: quality::GuestEcho::default(),
             quality_until: None,
+            pending_ice: VecDeque::new(),
+            pending_events: VecDeque::new(),
         }
+    }
+
+    fn work_pending(&self) -> bool {
+        !self.pending_ice.is_empty() || !self.pending_events.is_empty()
+    }
+
+    fn enqueue_ice(&mut self, text: String) -> Result<(), RoomError> {
+        if self.pending_ice.len() >= CASCADE_INBOUND_QUEUE {
+            return Err(RoomError::QueueFull);
+        }
+        self.pending_ice.push_back(text);
+        Ok(())
+    }
+
+    fn enqueue_event(&mut self, event: MeshEvent) -> Result<(), RoomError> {
+        if self.pending_events.len() >= CASCADE_INBOUND_QUEUE {
+            return Err(RoomError::QueueFull);
+        }
+        self.pending_events.push_back(event);
+        Ok(())
     }
 
     fn start(
@@ -854,27 +946,185 @@ async fn commit_wan_edge(
     }
 }
 
-async fn edge_events(
+/// Same attach rule as the old `edge_events` drain: guests mark answers when
+/// relay comparison is allowed; hosts leave offers unchanged.
+fn drained_ice_text(ice: String, attach_quality: bool) -> String {
+    if attach_quality {
+        quality::with_answer_quality_v1(&ice)
+    } else {
+        ice
+    }
+}
+
+fn refill_edge(edge: &mut Edge, attach_quality: bool) -> Result<(), RoomError> {
+    let (signals, events) = match edge.link.as_mut() {
+        Some(link) => {
+            link.pump().map_err(transport_error)?;
+            (link.drain_signals(), link.drain_events())
+        }
+        None => return Ok(()),
+    };
+    for ice in signals {
+        if edge.route == WanRoute::Connecting {
+            edge.enqueue_ice(drained_ice_text(ice, attach_quality))?;
+        }
+    }
+    for event in events {
+        edge.enqueue_event(event)?;
+    }
+    Ok(())
+}
+
+/// Send one pending ICE signal when budget remains. Host and guest round-robin
+/// this helper so a full edge cannot consume the whole turn.
+async fn flush_edge_ice(
     edge: &mut Edge,
     signaling: &mut Option<SignalSession>,
     slot: u8,
-    attach_quality: bool,
-) -> Result<Vec<MeshEvent>, RoomError> {
-    let Some(link) = &mut edge.link else {
-        return Ok(Vec::new());
+    budget: &mut usize,
+) -> Result<bool, RoomError> {
+    if *budget == 0 {
+        return Ok(false);
+    }
+    let Some(text) = edge.pending_ice.pop_front() else {
+        return Ok(false);
     };
-    link.pump().map_err(transport_error)?;
-    for ice in link.drain_signals() {
-        if edge.route == WanRoute::Connecting {
-            let text = if attach_quality {
-                quality::with_answer_quality_v1(&ice)
-            } else {
-                ice
-            };
-            signal(signaling, slot, &text).await?;
+    signal(signaling, slot, &text).await?;
+    *budget -= 1;
+    Ok(true)
+}
+
+fn apply_host_mesh_event(
+    admission: &Roster,
+    output: &SyncSender<Message>,
+    slot: u8,
+    edge: &mut Edge,
+    event: MeshEvent,
+) -> Result<(), RoomError> {
+    match event {
+        MeshEvent::Frame {
+            bytes,
+            latest: false,
+        } => {
+            if let Some(text) = quality_signal(&bytes) {
+                if edge.route == WanRoute::Connecting {
+                    if let Some(probe) = quality::parse_probe(&text) {
+                        if probe.kind == quality::Kind::Answer
+                            && probe.path == quality::Path::Direct
+                        {
+                            edge.quality.on_answer(
+                                quality::Path::Direct,
+                                probe.index,
+                                Instant::now(),
+                            );
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            if edge.route == WanRoute::Direct {
+                let seat = admission
+                    .seat(Address::Wan(slot))
+                    .ok_or(RoomError::Protocol)?;
+                publish(output, frame(seat, bytes))?;
+            }
+        }
+        MeshEvent::Closed if edge.route == WanRoute::Direct => return Err(RoomError::Closed),
+        MeshEvent::Closed => {
+            edge.link = None;
+            edge.quality.abort();
+            edge.quality_until = None;
+            edge.pending_ice.clear();
+            edge.pending_events.clear();
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+async fn maybe_commit_host_edge(
+    edge: &mut Edge,
+    signaling: &mut Option<SignalSession>,
+    slot: u8,
+    relay: bool,
+) -> Result<(), RoomError> {
+    if edge.route != WanRoute::Connecting || edge.work_pending() {
+        return Ok(());
+    }
+    if edge.direct_ready() {
+        if relay && edge.quality.capable() {
+            if !edge.quality.started() {
+                send_quality_probes(edge, signaling, slot).await?;
+            }
+            let expired = edge
+                .quality_until
+                .is_some_and(|until| tokio::time::Instant::now() >= until);
+            if edge.quality.complete() || expired {
+                let direct = edge.quality.decide(relay);
+                if !direct && !relay {
+                    return Err(transport_error("no direct room route"));
+                }
+                commit_wan_edge(edge, signaling, slot, direct).await?;
+            }
+        } else {
+            commit_wan_edge(edge, signaling, slot, true).await?;
+        }
+    } else if edge.link.is_none() {
+        if !relay {
+            return Err(transport_error("no direct room route"));
+        }
+        commit_wan_edge(edge, signaling, slot, false).await?;
+    }
+    Ok(())
+}
+
+/// Round-robin a bounded ICE/event slice so inbound signaling stays live.
+/// Returns true when another turn still has local edge work.
+async fn service_host_edges(
+    admission: &Roster,
+    edges: &mut BTreeMap<u8, Edge>,
+    signaling: &mut Option<SignalSession>,
+    output: &SyncSender<Message>,
+    relay: bool,
+) -> Result<bool, RoomError> {
+    let slots: Vec<u8> = edges.keys().copied().collect();
+    for slot in &slots {
+        if let Some(edge) = edges.get_mut(slot) {
+            // Mark quality on drained answers when this room compares relay.
+            refill_edge(edge, relay)?;
         }
     }
-    Ok(link.drain_events())
+    let mut budget = EDGE_SERVICE_BUDGET;
+    while budget > 0 {
+        let mut progressed = false;
+        for &slot in &slots {
+            if budget == 0 {
+                break;
+            }
+            let Some(edge) = edges.get_mut(&slot) else {
+                continue;
+            };
+            if flush_edge_ice(edge, signaling, slot, &mut budget).await? {
+                progressed = true;
+                continue;
+            }
+            if let Some(event) = edge.pending_events.pop_front() {
+                apply_host_mesh_event(admission, output, slot, edge, event)?;
+                budget -= 1;
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    for &slot in &slots {
+        let Some(edge) = edges.get_mut(&slot) else {
+            continue;
+        };
+        maybe_commit_host_edge(edge, signaling, slot, relay).await?;
+    }
+    Ok(edges.values().any(Edge::work_pending))
 }
 
 async fn host(
@@ -975,15 +1225,30 @@ async fn host(
                 }
                 Ok(SignalEvent::MeshSignal { slot, text }) => {
                     if let Some(code) = text.strip_prefix("cascade:hello:") {
-                        if edges.contains_key(&slot) { continue; }
-                        if negotiating || Consent::parse(code).ok()
-                            .and_then(|guest| admission.admit(Address::Wan(slot), guest)).is_none()
-                        {
-                            let broker = signaling.as_mut().ok_or(RoomError::NotReady)?;
-                            broker.leave(slot).await.map_err(transport_error)?;
-                            continue;
+                        let parsed = Consent::parse(code);
+                        match wan_hello_verdict(
+                            invitation.count,
+                            slot,
+                            negotiating,
+                            edges.contains_key(&slot) || admission.seated(Address::Wan(slot)),
+                            parsed.is_ok(),
+                            admission.full(),
+                        ) {
+                            HelloVerdict::Duplicate => {}
+                            HelloVerdict::Reject => {
+                                let broker = signaling.as_mut().ok_or(RoomError::NotReady)?;
+                                broker.leave(slot).await.map_err(transport_error)?;
+                            }
+                            HelloVerdict::Accept => {
+                                let guest = parsed.map_err(|_| RoomError::Protocol)?;
+                                if admission.admit(Address::Wan(slot), guest).is_none() {
+                                    let broker = signaling.as_mut().ok_or(RoomError::NotReady)?;
+                                    broker.leave(slot).await.map_err(transport_error)?;
+                                    continue;
+                                }
+                                edges.insert(slot, Edge::new());
+                            }
                         }
-                        edges.insert(slot, Edge::new());
                     } else if let Some(edge) = edges.get_mut(&slot) {
                         if text.starts_with("rtc:") && edge.link.is_some() {
                             if edge.route == WanRoute::Connecting
@@ -998,6 +1263,8 @@ async fn host(
                             edge.link = None;
                             edge.quality.abort();
                             edge.quality_until = None;
+                            edge.pending_ice.clear();
+                            edge.pending_events.clear();
                         } else if let Some(probe) = quality::parse_probe(&text) {
                             if edge.route == WanRoute::Connecting
                                 && probe.kind == quality::Kind::Answer
@@ -1021,16 +1288,26 @@ async fn host(
                     }
                 }
                 Ok(SignalEvent::PeerClosed { slot }) => {
-                    if let Some(edge) = edges.get(&slot) {
-                        // Once committed, a direct connection has its own
-                        // independent close notification from the DataChannel.
-                        if edge.route == WanRoute::Direct { continue; }
-                        if negotiating { return Err(RoomError::Closed); }
-                        if let Some(seat) = admission.seat(Address::Wan(slot)) {
-                            admission.members[usize::from(seat - 1)] = None;
-                        }
-                        edges.remove(&slot);
+                    // Once committed, a direct connection has its own
+                    // independent close notification from the DataChannel.
+                    if edges
+                        .get(&slot)
+                        .is_some_and(|edge| edge.route == WanRoute::Direct)
+                    {
+                        continue;
                     }
+                    if negotiating {
+                        if edges.contains_key(&slot) {
+                            return Err(RoomError::Closed);
+                        }
+                        continue;
+                    }
+                    // Pre-negotiation close frees the WAN seat so a later
+                    // hello on this broker slot can admit.
+                    if let Some(seat) = admission.seat(Address::Wan(slot)) {
+                        admission.members[usize::from(seat - 1)] = None;
+                    }
+                    edges.remove(&slot);
                 }
                 Ok(SignalEvent::Closed | SignalEvent::Failed(_)) | Err(_) => {
                     if lan.is_empty() || edges.values().any(|edge| edge.route != WanRoute::Direct) {
@@ -1069,11 +1346,15 @@ async fn host(
                     edge.link = None;
                     edge.quality.abort();
                     edge.quality_until = None;
+                    edge.pending_ice.clear();
+                    edge.pending_events.clear();
                 }
             }
             _ = deadline(quality_deadline) => {}
         }
-        if !negotiating && admission.full() {
+        if !negotiating
+            && cascade_ready_to_negotiate(invitation.count, &admission, &edges)
+        {
             negotiating = true;
             wan_used.store(!edges.is_empty(), Ordering::Release);
             if edges.is_empty() {
@@ -1098,74 +1379,11 @@ async fn host(
         if !negotiating {
             continue;
         }
-        for (&slot, edge) in &mut edges {
-            for event in edge_events(edge, &mut signaling, slot, false).await? {
-                match event {
-                    MeshEvent::Frame {
-                        bytes,
-                        latest: false,
-                    } => {
-                        if let Some(text) = quality_signal(&bytes) {
-                            if edge.route == WanRoute::Connecting {
-                                if let Some(probe) = quality::parse_probe(&text) {
-                                    if probe.kind == quality::Kind::Answer
-                                        && probe.path == quality::Path::Direct
-                                    {
-                                        edge.quality.on_answer(
-                                            quality::Path::Direct,
-                                            probe.index,
-                                            Instant::now(),
-                                        );
-                                    }
-                                }
-                            }
-                            continue;
-                        }
-                        if edge.route == WanRoute::Direct {
-                            let seat = admission
-                                .seat(Address::Wan(slot))
-                                .ok_or(RoomError::Protocol)?;
-                            publish(output, frame(seat, bytes))?;
-                        }
-                    }
-                    MeshEvent::Closed if edge.route == WanRoute::Direct => {
-                        return Err(RoomError::Closed)
-                    }
-                    MeshEvent::Closed => {
-                        edge.link = None;
-                        edge.quality.abort();
-                        edge.quality_until = None;
-                    }
-                    _ => {}
-                }
-            }
-            if edge.route != WanRoute::Connecting {
-                continue;
-            }
-            if edge.direct_ready() {
-                if relay && edge.quality.capable() {
-                    if !edge.quality.started() {
-                        send_quality_probes(edge, &mut signaling, slot).await?;
-                    }
-                    let expired = edge
-                        .quality_until
-                        .is_some_and(|until| tokio::time::Instant::now() >= until);
-                    if edge.quality.complete() || expired {
-                        let direct = edge.quality.decide(relay);
-                        if !direct && !relay {
-                            return Err(transport_error("no direct room route"));
-                        }
-                        commit_wan_edge(edge, &mut signaling, slot, direct).await?;
-                    }
-                } else {
-                    commit_wan_edge(edge, &mut signaling, slot, true).await?;
-                }
-            } else if edge.link.is_none() {
-                if !relay {
-                    return Err(transport_error("no direct room route"));
-                }
-                commit_wan_edge(edge, &mut signaling, slot, false).await?;
-            }
+        // One bounded ICE/event slice per turn. Remaining work keeps the
+        // host loop alive so the next select can read hellos and commands.
+        if service_host_edges(&admission, &mut edges, &mut signaling, output, relay).await? {
+            wake.notify();
+            continue;
         }
         if edges
             .values()
@@ -1265,7 +1483,14 @@ async fn guest(
                 }
             }
         }
-        for event in edge_events(&mut edge, &mut signaling, 0, relay).await? {
+        refill_edge(&mut edge, relay)?;
+        let mut budget = EDGE_SERVICE_BUDGET;
+        while flush_edge_ice(&mut edge, &mut signaling, 0, &mut budget).await? {}
+        while budget > 0 {
+            let Some(event) = edge.pending_events.pop_front() else {
+                break;
+            };
+            budget -= 1;
             match event {
                 MeshEvent::Open => {
                     signal(&mut signaling, 0, "ready").await?;
@@ -1303,10 +1528,16 @@ async fn guest(
                 }
                 MeshEvent::Closed => {
                     edge.link = None;
+                    edge.pending_ice.clear();
+                    edge.pending_events.clear();
                     signal(&mut signaling, 0, "fallback").await?;
                 }
                 _ => {}
             }
+        }
+        if edge.work_pending() {
+            wake.notify();
+            continue;
         }
     }
 }
@@ -1318,6 +1549,7 @@ mod tests {
         room_signal::tests::{cascade_lan_host, BrokerProbe, TestBroker},
         rooms::{rendezvous_config, IceServer},
     };
+    use std::collections::BTreeSet;
 
     fn invitation(count: u8) -> RoomInvitation {
         RoomInvitation::new(
@@ -1541,6 +1773,7 @@ mod tests {
         assert!(CASCADE_INBOUND_QUEUE >= pending_burst);
         assert_eq!(CASCADE_COMMAND_QUEUE, SIGNAL_QUEUE * MAX_SEATS as usize);
         assert_eq!(CASCADE_INBOUND_QUEUE, SIGNAL_QUEUE * MAX_SEATS as usize);
+        assert!(CASCADE_INBOUND_QUEUE >= usize::from(SIGNAL_QUEUE) * usize::from(MAX_SEATS - 1));
 
         let (cmd_tx, mut cmd_rx) = asynchronous::channel(CASCADE_COMMAND_QUEUE);
         for index in 0..directed.max(pending_burst) {
@@ -1826,5 +2059,487 @@ mod tests {
             MAX_LAN_ENDPOINTS,
         );
         assert!(capped.is_empty());
+    }
+
+    struct WanAdmitSim {
+        count: u8,
+        admission: Roster,
+        present: BTreeSet<u8>,
+        edges: BTreeSet<u8>,
+        negotiating: bool,
+        leaves: Vec<u8>,
+        seats: BTreeMap<u8, u8>,
+    }
+
+    impl WanAdmitSim {
+        fn new(count: u8) -> Self {
+            Self {
+                count,
+                admission: Roster::new(count),
+                present: BTreeSet::new(),
+                edges: BTreeSet::new(),
+                negotiating: false,
+                leaves: Vec::new(),
+                seats: BTreeMap::new(),
+            }
+        }
+
+        fn ready_slot(&mut self, slot: u8) {
+            if slot >= 1 && slot < self.count {
+                self.present.insert(slot);
+            }
+        }
+
+        fn hello(&mut self, slot: u8, code: &str) {
+            let parsed = Consent::parse(code);
+            match wan_hello_verdict(
+                self.count,
+                slot,
+                self.negotiating,
+                self.edges.contains(&slot) || self.admission.seated(Address::Wan(slot)),
+                parsed.is_ok(),
+                self.admission.full(),
+            ) {
+                HelloVerdict::Duplicate => {}
+                HelloVerdict::Reject => self.leaves.push(slot),
+                HelloVerdict::Accept => {
+                    let guest = parsed.expect("accept requires valid consent");
+                    let seat = self
+                        .admission
+                        .admit(Address::Wan(slot), guest)
+                        .expect("accept requires a free roster seat");
+                    self.present.insert(slot);
+                    self.edges.insert(slot);
+                    self.seats.insert(slot, seat);
+                }
+            }
+            if !self.negotiating
+                && self.admission.full()
+                && (1..self.count).all(|slot| {
+                    self.edges.contains(&slot) && self.admission.seated(Address::Wan(slot))
+                })
+            {
+                self.negotiating = true;
+            }
+        }
+
+        fn close_before_seal(&mut self, slot: u8) {
+            self.present.remove(&slot);
+            if self.negotiating {
+                return;
+            }
+            if let Some(seat) = self.admission.seat(Address::Wan(slot)) {
+                self.admission.members[usize::from(seat - 1)] = None;
+            }
+            self.edges.remove(&slot);
+            self.seats.remove(&slot);
+        }
+    }
+
+    #[test]
+    fn eight_seat_wan_reordered_slow_and_duplicate_hellos_admit_without_leave() {
+        let mut room = WanAdmitSim::new(MAX_SEATS);
+        for slot in (1..MAX_SEATS).rev() {
+            room.ready_slot(slot);
+        }
+        assert!(!room.admission.full());
+        assert!(!room.negotiating);
+
+        // Slow last slots stay admissible; duplicates never leave.
+        for slot in [7, 2, 6, 1, 5] {
+            room.hello(slot, "auto-relay");
+            room.hello(slot, "auto-relay");
+            assert!(room.leaves.is_empty());
+            assert!(!room.negotiating);
+        }
+        room.hello(3, "auto");
+        room.hello(4, "direct");
+        room.hello(3, "auto");
+        room.hello(4, "direct");
+
+        assert!(room.leaves.is_empty());
+        assert!(room.negotiating);
+        assert_eq!(room.edges.len(), usize::from(MAX_SEATS - 1));
+        let mut seats: Vec<u8> = room.seats.values().copied().collect();
+        seats.sort_unstable();
+        assert_eq!(seats, (1..MAX_SEATS).collect::<Vec<_>>());
+        assert_eq!(ADMISSION_TIMEOUT, Duration::from_secs(42));
+        assert_eq!(EDGE_SERVICE_BUDGET, PENDING_QUEUE / 2);
+        assert!(EDGE_SERVICE_BUDGET < PENDING_QUEUE);
+    }
+
+    #[test]
+    fn wan_hello_waits_for_every_present_slot_before_negotiate() {
+        let mut room = WanAdmitSim::new(MAX_SEATS);
+        for slot in 1..MAX_SEATS {
+            room.ready_slot(slot);
+            if slot < MAX_SEATS - 1 {
+                room.hello(slot, "auto-relay");
+            }
+        }
+        assert_eq!(room.edges.len(), usize::from(MAX_SEATS - 2));
+        assert!(!room.admission.full());
+        assert!(!room.negotiating);
+        assert!(room.leaves.is_empty());
+        room.hello(MAX_SEATS - 1, "auto-relay");
+        assert!(room.negotiating);
+        assert!(room.leaves.is_empty());
+        assert_eq!(ADMISSION_TIMEOUT, Duration::from_secs(42));
+        assert_eq!(crate::room_signal::REGISTRATION_MS, 12_000);
+    }
+
+    #[test]
+    fn invalid_wan_hello_before_negotiate_leaves_without_seating() {
+        let mut room = WanAdmitSim::new(MAX_SEATS);
+        room.ready_slot(1);
+        room.hello(1, "nope");
+        assert_eq!(room.leaves, vec![1]);
+        assert!(room.edges.is_empty());
+        assert!(!room.admission.full());
+        room.hello(1, "auto-relay");
+        assert_eq!(room.leaves, vec![1]);
+        assert_eq!(room.edges.len(), 1);
+        assert!(!room.negotiating);
+    }
+
+    #[test]
+    fn excess_and_post_seal_wan_hellos_are_rejected_without_readmitting() {
+        let mut room = WanAdmitSim::new(MAX_SEATS);
+        for slot in 1..MAX_SEATS {
+            room.ready_slot(slot);
+            room.hello(slot, "auto-relay");
+        }
+        assert!(room.negotiating);
+        room.hello(1, "auto-relay");
+        assert!(room.leaves.is_empty(), "duplicate after seal stays ignored");
+        room.hello(1, "nope");
+        assert!(
+            room.leaves.is_empty(),
+            "duplicate slot keeps the admitted edge even if a later hello is malformed"
+        );
+
+        // Broker cannot mint slot 8 at count 8; treat it as excess/invalid.
+        room.hello(MAX_SEATS, "auto-relay");
+        assert_eq!(room.leaves, vec![MAX_SEATS]);
+
+        let mut late = WanAdmitSim::new(3);
+        late.ready_slot(1);
+        late.hello(1, "direct");
+        late.ready_slot(2);
+        late.hello(2, "direct");
+        assert!(late.negotiating);
+        late.ready_slot(2);
+        late.hello(2, "direct");
+        assert!(late.leaves.is_empty());
+        late.hello(2, "auto-relay");
+        assert!(late.leaves.is_empty());
+
+        let mut refused = WanAdmitSim::new(2);
+        refused.ready_slot(1);
+        refused.hello(1, "direct");
+        assert!(refused.negotiating);
+        refused.hello(1, "direct");
+        refused.hello(0, "direct");
+        assert_eq!(refused.leaves, vec![0]);
+
+        let mut after = WanAdmitSim::new(3);
+        after.ready_slot(1);
+        after.hello(1, "direct");
+        after.negotiating = true;
+        after.ready_slot(2);
+        after.hello(2, "direct");
+        assert_eq!(after.leaves, vec![2], "first hello after negotiate leaves");
+        assert!(!after.edges.contains(&2));
+        after.hello(1, "direct");
+        assert_eq!(after.leaves, vec![2], "retried hello after negotiate stays ignored");
+
+        assert_eq!(
+            wan_hello_verdict(2, 1, true, false, true, true),
+            HelloVerdict::Reject
+        );
+        assert_eq!(
+            wan_hello_verdict(8, 7, false, false, false, false),
+            HelloVerdict::Reject
+        );
+        assert_eq!(
+            wan_hello_verdict(8, 7, false, false, true, true),
+            HelloVerdict::Reject
+        );
+    }
+
+    #[test]
+    fn pre_seal_disconnect_releases_slot_for_slow_replacement_hello() {
+        let mut room = WanAdmitSim::new(3);
+        room.ready_slot(1);
+        room.hello(1, "auto-relay");
+        room.ready_slot(2);
+        room.close_before_seal(2);
+        room.ready_slot(2);
+        room.hello(2, "auto");
+        assert!(room.leaves.is_empty());
+        assert!(room.negotiating);
+        assert_eq!(room.seats.get(&2).copied(), Some(2));
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum BurstSignal {
+        Ice,
+        Hello(u8),
+    }
+
+    fn eight_seat_ice_hello_burst() -> VecDeque<BurstSignal> {
+        let guests = usize::from(MAX_SEATS - 1);
+        let mut inbound = VecDeque::new();
+        for _ in 0..guests * usize::from(SIGNAL_QUEUE) {
+            inbound.push_back(BurstSignal::Ice);
+        }
+        for slot in (1..MAX_SEATS).rev() {
+            inbound.push_back(BurstSignal::Hello(slot));
+        }
+        inbound
+    }
+
+    #[test]
+    fn burst_ice_fair_service_keeps_inbound_signaling_under_pending_queue() {
+        let guests = usize::from(MAX_SEATS - 1);
+        let ice_burst = guests * usize::from(SIGNAL_QUEUE);
+        assert!(ice_burst > PENDING_QUEUE);
+        assert_eq!(EDGE_SERVICE_BUDGET, PENDING_QUEUE / 2);
+
+        let mut room = WanAdmitSim::new(MAX_SEATS);
+        for slot in (1..MAX_SEATS).rev() {
+            room.ready_slot(slot);
+            room.hello(slot, "auto-relay");
+            room.hello(slot, "auto-relay");
+        }
+        assert!(room.leaves.is_empty());
+        assert!(room.negotiating);
+
+        // Old loop: one inbound read, then drain every ICE item while later
+        // hellos stay unread. The unread hello suffix sits behind the burst.
+        let unbounded = eight_seat_ice_hello_burst();
+        let unbounded_unread_when_ice_done = unbounded
+            .iter()
+            .skip_while(|signal| matches!(signal, BurstSignal::Ice))
+            .count();
+        assert_eq!(unbounded_unread_when_ice_done, guests);
+        assert!(
+            ice_burst + guests > PENDING_QUEUE,
+            "legacy pending cap overflows if hellos wait out the ICE drain"
+        );
+        let first_hello_unbounded = unbounded
+            .iter()
+            .position(|signal| matches!(signal, BurstSignal::Hello(_)))
+            .expect("hello behind ICE");
+        assert_eq!(first_hello_unbounded, ice_burst);
+
+        // Fair loop: each turn reads one inbound signal, then services at
+        // most EDGE_SERVICE_BUDGET local ICE items and yields.
+        let mut fair = eight_seat_ice_hello_burst();
+        let mut edge_work = 0usize;
+        let mut hellos = Vec::new();
+        let mut handled_ice = 0usize;
+        let mut turns = 0usize;
+        let mut hello_turns = Vec::new();
+        while !fair.is_empty() || edge_work > 0 {
+            turns += 1;
+            assert!(turns < 10_000, "fair service stalled");
+            if let Some(signal) = fair.pop_front() {
+                match signal {
+                    BurstSignal::Ice => {
+                        edge_work += 1;
+                        handled_ice += 1;
+                    }
+                    BurstSignal::Hello(slot) => {
+                        hellos.push(slot);
+                        hello_turns.push(turns);
+                    }
+                }
+            }
+            let served = edge_work.min(EDGE_SERVICE_BUDGET);
+            edge_work -= served;
+        }
+
+        assert_eq!(handled_ice, ice_burst);
+        assert_eq!(hellos, (1..MAX_SEATS).rev().collect::<Vec<_>>());
+        assert_eq!(hello_turns.first().copied(), Some(ice_burst + 1));
+        assert!(
+            turns < ice_burst + guests + ice_burst,
+            "budgeted slices still finish without waiting on product timeouts"
+        );
+        assert!(turns >= ice_burst.div_ceil(EDGE_SERVICE_BUDGET));
+        assert_eq!(ADMISSION_TIMEOUT, Duration::from_secs(42));
+        assert_eq!(crate::room_signal::REGISTRATION_MS, 12_000);
+    }
+
+    #[test]
+    fn fair_budget_reads_slow_hellos_before_ice_burst_finishes() {
+        let ice_burst = usize::from(MAX_SEATS - 1) * usize::from(SIGNAL_QUEUE);
+        let mut inbound = VecDeque::new();
+        inbound.push_back(BurstSignal::Ice);
+        for slot in 1..MAX_SEATS {
+            inbound.push_back(BurstSignal::Hello(slot));
+        }
+        for _ in 1..ice_burst {
+            inbound.push_back(BurstSignal::Ice);
+        }
+
+        let mut unbounded_ice = 0usize;
+        let mut unbounded_hellos_blocked = 0usize;
+        for signal in &inbound {
+            match signal {
+                BurstSignal::Ice => unbounded_ice += 1,
+                BurstSignal::Hello(_) if unbounded_ice < ice_burst => {
+                    unbounded_hellos_blocked += 1;
+                }
+                BurstSignal::Hello(_) => {}
+            }
+        }
+        assert_eq!(unbounded_hellos_blocked, usize::from(MAX_SEATS - 1));
+
+        let mut edge_work = 0usize;
+        let mut seen_hellos = 0usize;
+        let mut ice_left = ice_burst;
+        let mut turns_until_all_hellos = 0usize;
+        while seen_hellos < usize::from(MAX_SEATS - 1) {
+            turns_until_all_hellos += 1;
+            assert!(turns_until_all_hellos < 10_000, "hello starved");
+            if let Some(signal) = inbound.pop_front() {
+                match signal {
+                    BurstSignal::Ice => {
+                        edge_work += 1;
+                        ice_left -= 1;
+                    }
+                    BurstSignal::Hello(_) => seen_hellos += 1,
+                }
+            }
+            edge_work -= edge_work.min(EDGE_SERVICE_BUDGET);
+        }
+        assert_eq!(seen_hellos, usize::from(MAX_SEATS - 1));
+        assert!(
+            ice_left > 0,
+            "slow hellos are read while ICE work is still queued"
+        );
+        assert!(turns_until_all_hellos <= 1 + usize::from(MAX_SEATS - 1));
+        assert_eq!(EDGE_SERVICE_BUDGET, PENDING_QUEUE / 2);
+        assert!(EDGE_SERVICE_BUDGET < ice_burst);
+    }
+
+    #[test]
+    fn wan_only_negotiate_requires_hello_on_every_broker_slot() {
+        let mut admission = Roster::new(MAX_SEATS);
+        let mut edges = BTreeMap::new();
+        let consent = Consent::parse("auto-relay").unwrap();
+        for slot in 1..MAX_SEATS - 1 {
+            admission.admit(Address::Wan(slot), consent).unwrap();
+            edges.insert(slot, Edge::new());
+        }
+        assert!(!cascade_ready_to_negotiate(MAX_SEATS, &admission, &edges));
+        admission
+            .admit(Address::Wan(MAX_SEATS - 1), consent)
+            .unwrap();
+        assert!(!cascade_ready_to_negotiate(MAX_SEATS, &admission, &edges));
+        edges.insert(MAX_SEATS - 1, Edge::new());
+        assert!(cascade_ready_to_negotiate(MAX_SEATS, &admission, &edges));
+        assert_eq!(
+            wan_hello_verdict(MAX_SEATS, MAX_SEATS - 1, false, true, true, true),
+            HelloVerdict::Duplicate
+        );
+    }
+
+    #[test]
+    fn pre_negotiation_close_frees_wan_seat_for_later_hello() {
+        let mut admission = Roster::new(3);
+        let consent = Consent::parse("auto").unwrap();
+        let first = admission.admit(Address::Wan(1), consent).unwrap();
+        assert_eq!(first, 1);
+        assert!(admission.seated(Address::Wan(1)));
+        admission.members[usize::from(first - 1)] = None;
+        assert!(!admission.seated(Address::Wan(1)));
+        assert!(!admission.full());
+        let replacement = admission.admit(Address::Wan(1), consent).unwrap();
+        assert_eq!(replacement, 1);
+        admission.admit(Address::Wan(2), consent).unwrap();
+        let mut edges = BTreeMap::new();
+        edges.insert(1, Edge::new());
+        assert!(!cascade_ready_to_negotiate(3, &admission, &edges));
+        edges.insert(2, Edge::new());
+        assert!(cascade_ready_to_negotiate(3, &admission, &edges));
+        assert_eq!(ADMISSION_TIMEOUT, Duration::from_secs(42));
+        assert_eq!(crate::room_signal::REGISTRATION_MS, 12_000);
+    }
+
+    #[test]
+    fn drained_answer_ice_attaches_quality_only_when_relay_compare_is_on() {
+        let answer = r#"rtc:{"description":{"type":"answer","sdp":"v=0"}}"#.to_string();
+        let offer = r#"rtc:{"description":{"type":"offer","sdp":"v=0"}}"#.to_string();
+        assert_eq!(drained_ice_text(answer.clone(), false), answer);
+        let marked = drained_ice_text(answer, true);
+        assert!(quality::answer_has_quality_v1(&marked));
+        assert_eq!(drained_ice_text(offer.clone(), true), offer);
+        assert_eq!(drained_ice_text(offer.clone(), false), offer);
+    }
+
+    #[test]
+    fn edge_pending_queues_fail_closed_at_cascade_inbound_cap() {
+        assert_eq!(CASCADE_INBOUND_QUEUE, SIGNAL_QUEUE * MAX_SEATS as usize);
+        let mut edge = Edge::new();
+        for index in 0..CASCADE_INBOUND_QUEUE {
+            edge.enqueue_ice(format!("rtc:{index}")).unwrap();
+            edge.enqueue_event(MeshEvent::Open).unwrap();
+        }
+        assert_eq!(edge.pending_ice.len(), CASCADE_INBOUND_QUEUE);
+        assert_eq!(edge.pending_events.len(), CASCADE_INBOUND_QUEUE);
+        assert_eq!(
+            edge.enqueue_ice("rtc:overflow".into()),
+            Err(RoomError::QueueFull)
+        );
+        assert_eq!(
+            edge.enqueue_event(MeshEvent::Open),
+            Err(RoomError::QueueFull)
+        );
+        assert_eq!(edge.pending_ice.len(), CASCADE_INBOUND_QUEUE);
+        assert_eq!(edge.pending_events.len(), CASCADE_INBOUND_QUEUE);
+        assert!(edge.work_pending());
+    }
+
+    #[test]
+    fn admission_queue_overflow_fails_closed_at_cascade_cap() {
+        use crate::room_transport::{BoundedQueue, TransportError, ADMISSION_QUEUE};
+
+        assert_eq!(ADMISSION_QUEUE, SIGNAL_QUEUE * MAX_SEATS as usize);
+        assert!(ADMISSION_QUEUE > PENDING_QUEUE);
+        assert_eq!(CASCADE_INBOUND_QUEUE, ADMISSION_QUEUE);
+        assert_eq!(CASCADE_COMMAND_QUEUE, ADMISSION_QUEUE);
+
+        let guests = usize::from(MAX_SEATS - 1);
+        let registration_burst = 1 + guests + guests;
+        assert!(registration_burst <= ADMISSION_QUEUE);
+        assert!(guests * (1 + usize::from(SIGNAL_QUEUE)) > PENDING_QUEUE);
+
+        let mut admission = BoundedQueue::admission();
+        assert_eq!(admission.cap(), ADMISSION_QUEUE);
+        for index in 0..ADMISSION_QUEUE {
+            admission
+                .try_push(index)
+                .unwrap_or_else(|_| panic!("admission burst dropped event {index}"));
+        }
+        assert_eq!(admission.len(), ADMISSION_QUEUE);
+        assert_eq!(
+            admission.try_push(ADMISSION_QUEUE),
+            Err(TransportError::QueueFull)
+        );
+        assert_eq!(admission.len(), ADMISSION_QUEUE);
+
+        let mut pending = BoundedQueue::<usize>::pending();
+        for index in 0..PENDING_QUEUE {
+            pending.try_push(index).unwrap();
+        }
+        assert_eq!(
+            pending.try_push(PENDING_QUEUE),
+            Err(TransportError::QueueFull)
+        );
+        assert_eq!(ADMISSION_TIMEOUT, Duration::from_secs(42));
+        assert_eq!(crate::room_signal::REGISTRATION_MS, 12_000);
     }
 }

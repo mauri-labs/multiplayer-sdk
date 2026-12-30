@@ -614,6 +614,247 @@ test("injected scheduler drives solo directClock and close cancels it", (t) => {
   assert.equal(steps.at(-1).tick, 5);
 });
 
+test("remote preview and input arrive ahead of state without changing authority", (t) => {
+  const clock = fakeClock();
+  const previews = [], steps = [];
+  const { client, ws, srv } = bootHost(t, {
+    clock, seat: 1, onPreview: (preview) => previews.push(preview), onStep: (s) => steps.push(s),
+  });
+  ws.deliver(srv.host(0, 1, 0));
+  ws.deliver(srv.signal({ signal: "preview:1:10:20:0", seat: 0, tick: 1 }));
+  assert.deepEqual(previews, [{ seat: 0, tick: 1, seq: 1, axes: [10, 20, 0, 0] }]);
+  assert.equal(steps.length, 0);
+  ws.deliver(srv.input(0, 1, GO));
+  assert.equal(previews.length, 1);
+  assert.equal(steps.length, 0);
+  ws.deliver(srv.input(0, 2, { steer: 10, gas: 20, brake: 0, hand: 40 }));
+  assert.equal(previews.length, 1);
+  ws.deliver(srv.state(1, 1, GO, NEUTRAL));
+  assert.equal(steps.length, 1);
+  assert.deepEqual(steps[0], { tick: 1, a: GO, b: NEUTRAL, generation: 1 });
+  client.input(GO);
+  const sent = ws.sent.map((b) => srv.decode(b));
+  assert.equal(sent.some((m) => typeof m.signal === "string" && m.signal.startsWith("preview:")), false);
+  const inputAt = sent.findIndex((m) => m.type === "input");
+  assert.ok(inputAt >= 0);
+  assert.equal(sent[inputAt].seq, 1);
+});
+
+test("duel preview drops stale, duplicate, own, malformed and out of range hints", (t) => {
+  const clock = fakeClock();
+  const previews = [];
+  const { ws, srv } = bootHost(t, { clock, seat: 1, onPreview: (preview) => previews.push(preview) });
+  ws.deliver(srv.host(0, 1, 0));
+  ws.deliver(srv.input(0, 1, GO));
+  assert.deepEqual(previews, [{ seat: 0, tick: 1, seq: 1, axes: [10, 20, 0, 0] }]);
+  for (const fields of [
+    { signal: "preview:1:11:20:0", seat: 0, tick: 1 },
+    { signal: "preview:2:11:20:0", seat: 0, tick: 2 },
+    { signal: "preview:2:11:20:0", seat: 1, tick: 1 },
+    { signal: "preview:01:10:20:0", seat: 0, tick: 1 },
+    { signal: "preview:2:+10:20:0", seat: 0, tick: 1 },
+    { signal: "preview:2:10:20:00", seat: 0, tick: 1 },
+    { signal: "preview:2:1001:0:0", seat: 0, tick: 1 },
+    { signal: "preview:2:0:0:1001", seat: 0, tick: 1 },
+    { signal: "preview:0:0:0:0", seat: 0, tick: 1 },
+    { signal: "preview:2:-0:0:0", seat: 0, tick: 1 },
+  ]) ws.deliver(srv.signal(fields));
+  assert.equal(previews.length, 1);
+  assert.equal(ws.readyState, 1);
+  ws.deliver(srv.signal({ signal: "preview:2:-10:20:5", seat: 0, tick: 1 }));
+  assert.deepEqual(previews[1], { seat: 0, tick: 1, seq: 2, axes: [-10, 20, 5, 0] });
+  ws.deliver(srv.state(1, 1, GO, NEUTRAL));
+  ws.deliver(srv.signal({ signal: "preview:3:10:20:0", seat: 0, tick: 1 }));
+  assert.equal(previews.length, 2);
+});
+
+test("Arena websocket never sends client preview signals", (t) => {
+  const clock = fakeClock();
+  for (const seat of [0, 1]) {
+    const previews = [];
+    const { client, ws, srv } = bootHost(t, {
+      clock, seat, onPreview: (preview) => previews.push(preview),
+    });
+    ws.deliver(srv.host(0, 1, 0));
+    client.input(GO);
+    client.input({ steer: 11, gas: 21, brake: 0, hand: 0 });
+    const sent = ws.sent.map((b) => srv.decode(b));
+    assert.equal(sent.some((m) => typeof m.signal === "string" && m.signal.startsWith("preview:")), false);
+    assert.deepEqual(sent.filter((m) => m.type === "input").map((m) => m.seq), [1, 2]);
+    if (seat === 1) {
+      ws.deliver(srv.signal({ signal: "preview:1:10:20:0", seat: 0, tick: 1 }));
+      assert.deepEqual(previews, [{ seat: 0, tick: 1, seq: 1, axes: [10, 20, 0, 0] }]);
+    }
+    assert.equal(ws.readyState, 1);
+    client.close();
+  }
+});
+
+const flushPeer = () => new Promise((resolve) => setImmediate(resolve));
+
+function duelSdp(kind) {
+  return [
+    "v=0",
+    "o=- 0 0 IN IP4 192.168.0.5",
+    "s=-",
+    "t=0 0",
+    "c=IN IP4 192.168.0.5",
+    "a=candidate:1 1 UDP 1 192.168.0.5 9 typ host",
+    `a=${kind}`,
+  ].join("\r\n");
+}
+
+class DuelMockChannel {
+  constructor(label, options = {}) {
+    this.label = label;
+    this.ordered = options.ordered !== false;
+    this.maxRetransmits = options.maxRetransmits;
+    this.maxPacketLifeTime = options.maxPacketLifeTime;
+    this.readyState = "connecting";
+    this.bufferedAmount = 0;
+    this.binaryType = "blob";
+    this.pair = null;
+  }
+  send(data) {
+    if (this.readyState !== "open") throw Error("closed channel");
+    const bytes = data instanceof Uint8Array ? data.slice() : new Uint8Array(data);
+    const peer = this.pair;
+    queueMicrotask(() => {
+      if (peer && peer.readyState === "open") {
+        peer.onmessage?.({
+          data: bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
+        });
+      }
+    });
+  }
+  close() {
+    if (this.readyState === "closed") return;
+    this.readyState = "closed";
+    this.onclose?.();
+  }
+  open() {
+    this.readyState = "open";
+    this.onopen?.();
+  }
+}
+
+function installDuelRtc(t) {
+  const world = { pcs: [], answerer: null };
+  const previous = globalThis.RTCPeerConnection;
+  class MockPeerConnection {
+    constructor(config) {
+      this.config = config;
+      this.localDescription = null;
+      this.remoteDescription = null;
+      this.connectionState = "new";
+      this.iceConnectionState = "new";
+      this.added = [];
+      this.channels = [];
+      this.closed = false;
+      world.pcs.push(this);
+    }
+    createDataChannel(label, options) {
+      const local = new DuelMockChannel(label, options);
+      this.channels.push(local);
+      if (world.answerer && world.answerer !== this) {
+        const remote = new DuelMockChannel(label, options);
+        local.pair = remote;
+        remote.pair = local;
+        world.answerer.channels.push(remote);
+        queueMicrotask(() => world.answerer.ondatachannel?.({ channel: remote }));
+      }
+      return local;
+    }
+    async createOffer() { return { type: "offer", sdp: duelSdp("offer") }; }
+    async createAnswer() { return { type: "answer", sdp: duelSdp("answer") }; }
+    async setLocalDescription(description) {
+      this.localDescription = { type: description.type, sdp: description.sdp };
+    }
+    async setRemoteDescription(description) {
+      this.remoteDescription = { type: description.type, sdp: description.sdp };
+    }
+    async addIceCandidate(value) { this.added.push(value); }
+    close() {
+      if (this.closed) return;
+      this.closed = true;
+      this.connectionState = "closed";
+      this.iceConnectionState = "closed";
+      this.onconnectionstatechange?.();
+    }
+  }
+  globalThis.RTCPeerConnection = MockPeerConnection;
+  t.after(() => {
+    if (previous) globalThis.RTCPeerConnection = previous;
+    else delete globalThis.RTCPeerConnection;
+  });
+  return world;
+}
+
+test("owner-to-guest fast duel stays speculative and websocket stays silent", async (t) => {
+  const world = installDuelRtc(t);
+  const clock = fakeClock();
+  useClock(t, clock);
+  const sockets = install(t);
+  const srv = serverCodec();
+  const previews = [], steps = [];
+  const guest = connectDuel({
+    wsUrl: "wss://arena.test/duel", matchId: MATCH, release: RELEASE, ticket: TICKET,
+    direct: true, scheduler: clock,
+    onPreview: (preview) => previews.push(preview),
+    onStep: (step) => steps.push(step),
+  });
+  const host = connectDuel({
+    wsUrl: "wss://arena.test/duel", matchId: MATCH, release: RELEASE, ticket: TICKET,
+    direct: true, scheduler: clock,
+  });
+  t.after(() => { guest.close(); host.close(); });
+  const guestWs = sockets[0], hostWs = sockets[1];
+  for (const [ws, seat, client] of [[guestWs, 1, guest], [hostWs, 0, host]]) {
+    ws.open();
+    ws.deliver(srv.schema());
+    ws.deliver(srv.seat(seat));
+    client.ready();
+    ws.deliver(srv.host(0, 1, 0));
+  }
+  world.answerer = null;
+  guestWs.deliver(srv.signal({ signal: "direct" }));
+  await flushPeer();
+  world.answerer = world.pcs[0];
+  hostWs.deliver(srv.signal({ signal: "direct" }));
+  const seen = [0, 0];
+  for (let n = 0; n < 16; n++) {
+    await flushPeer();
+    for (const [index, ws, peer] of [[0, guestWs, hostWs], [1, hostWs, guestWs]]) {
+      while (seen[index] < ws.sent.length) {
+        let msg;
+        try { msg = srv.decode(ws.sent[seen[index]++]); } catch { continue; }
+        if (typeof msg.signal === "string" && msg.signal.startsWith("rtc:"))
+          peer.deliver(srv.signal({ signal: msg.signal }));
+      }
+    }
+    for (const pc of world.pcs)
+      for (const channel of pc.channels)
+        if (channel.pair && channel.readyState !== "open") channel.open();
+  }
+  assert.equal(guestWs.sent.some((b) => srv.decode(b).signal === "linked"), true);
+  assert.equal(hostWs.sent.some((b) => srv.decode(b).signal === "linked"), true);
+  guestWs.deliver(srv.signal({ signal: "peer", seq: 1, tick: 0 }));
+  hostWs.deliver(srv.signal({ signal: "peer", seq: 1, tick: 0 }));
+  host.input(GO);
+  await flushPeer();
+  await flushPeer();
+  assert.deepEqual(previews, [{ seat: 0, tick: 1, seq: 1, axes: [10, 20, 0, 0] }]);
+  assert.equal(steps.length, 0);
+  assert.equal(guestWs.readyState, 1);
+  assert.equal(hostWs.sent.some((b) => {
+    try { return String(srv.decode(b).signal || "").startsWith("preview:"); } catch { return false; }
+  }), false);
+  clock.advance(PERIOD);
+  await flushPeer();
+  assert.equal(steps.length, 1);
+  assert.equal(steps[0].tick, 1);
+});
+
 test("injected scheduler expires a silent guest", (t) => {
   const scheduler = fakeClock();
   const { ws, srv } = bootHost(t, { scheduler, seat: 1 });

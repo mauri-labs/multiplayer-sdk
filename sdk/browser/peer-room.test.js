@@ -69,7 +69,7 @@ function player(room, { local = false, sendOk = () => true } = {}) {
       if (!open) return false;
       const copy = bytes instanceof Uint8Array ? bytes.slice() : new Uint8Array(bytes);
       sent.push(copy);
-      return sendOk();
+      return sendOk(copy);
     },
     close() {
       if (!open) return;
@@ -532,3 +532,202 @@ test("guest advances only after the complete input frontier and stops on revocat
   clock.advance(100)
   assert.equal(steps.length,1)
 })
+
+function previews(player) {
+  return player.messages().filter((m) => m.type === "signal" && typeof m.signal === "string" && m.signal.startsWith("preview:"));
+}
+
+test("accepted driving input publishes a preview before the ordered frame", (t) => {
+  const { clock, room, tickets, ended } = boot(t, 2);
+  const [host, guest] = joinAll(room, tickets);
+  host.input(1, GO);
+  const hint = previews(guest).at(-1);
+  assert.deepEqual(hint, {
+    type: "signal", matchId: ROOM, seat: 0, tick: 1, signal: "preview:1:10:20:0",
+  });
+  assert.equal(previews(host).length, 0);
+  assert.equal(guest.states().length, 0);
+  const previewAt = guest.messages().findIndex((m) => m.signal === "preview:1:10:20:0");
+  clock.advance(PERIOD);
+  const after = guest.messages();
+  const stateAt = after.findIndex((m) => m.type === "state" && m.tick === 1);
+  assert.ok(previewAt >= 0 && stateAt > previewAt);
+  assert.deepEqual(guest.states()[0].view.axes.slice(0, 4), [10, 20, 0, 0]);
+  guest.input(1, { steer: -1000, gas: 1000, brake: 5, hand: 640 });
+  assert.equal(previews(host).at(-1).signal, "preview:1:-1000:1000:5");
+  assert.equal(previews(host).at(-1).seat, 1);
+  assert.equal(previews(host).at(-1).tick, 2);
+  assert.equal(previews(host).at(-1).matchId, ROOM);
+  clock.advance(PERIOD);
+  assert.deepEqual(host.states().at(-1).view.axes, [10, 20, 0, 0, -1000, 1000, 5, 640]);
+  assert.equal(ended.length, 0);
+});
+
+test("preview skips rejected input, unchanged driving axes, and hand-only changes", (t) => {
+  const { clock, room, tickets } = boot(t, 2);
+  const [host, guest] = joinAll(room, tickets);
+  host.input(1, { steer: 1001, gas: 0, brake: 0, hand: 0 });
+  host.input(1, GO);
+  assert.equal(previews(guest).length, 1);
+  host.input(2, { steer: 10, gas: 20, brake: 0, hand: 640 });
+  host.input(3, GO);
+  assert.equal(previews(guest).length, 1);
+  host.input(4, NEUTRAL);
+  assert.equal(previews(guest).at(-1).signal, "preview:4:0:0:0");
+  clock.advance(PERIOD);
+  assert.deepEqual(host.states()[0].view.axes.slice(0, 4), [0, 0, 0, 0]);
+});
+
+test("preview stays speculative and user preview signals are not forwarded", (t) => {
+  const { clock, room, tickets, ended } = boot(t, 2);
+  const [host, guest] = joinAll(room, tickets);
+  host.input(1, GO);
+  guest.signal({ signal: "preview:9:99:99:0", seat: 0, tick: 1, matchId: ROOM });
+  guest.signal({ signal: "preview:01:10:20:0", seat: 0, tick: 1 });
+  guest.signal({ signal: "preview:2:+10:20:0", seat: 1, tick: 1 });
+  assert.equal(previews(host).length, 0);
+  assert.equal(previews(guest).length, 1);
+  clock.advance(PERIOD);
+  assert.deepEqual(host.states()[0].view.axes, [10, 20, 0, 0, 0, 0, 0, 0]);
+  assert.equal(ended.length, 0);
+});
+
+test("preview send failure is best effort and does not end the room", (t) => {
+  const { clock, room, tickets, ended } = boot(t, 2);
+  const host = player(room, { local: true });
+  const guest = player(room, {
+    sendOk(bytes) {
+      const msg = guest.codec.decode(bytes);
+      return !(msg.type === "signal" && typeof msg.signal === "string" && msg.signal.startsWith("preview:"));
+    },
+  });
+  host.auth(tickets[0]);
+  guest.auth(tickets[1]);
+  host.ready();
+  guest.ready();
+  host.input(1, GO);
+  assert.equal(ended.length, 0);
+  assert.equal(guest.closed, 0);
+  clock.advance(PERIOD);
+  assert.equal(host.states().length, 1);
+  assert.deepEqual(host.states()[0].view.axes.slice(0, 4), [10, 20, 0, 0]);
+  assert.equal(ended.length, 0);
+});
+
+test("relay sequencer forwards previews and mesh or cascade does not duplicate them", (t) => {
+  const relayed = boot(t, 3);
+  const relayPlayers = relayed.tickets.map((ticket, i) => {
+    const p = player(relayed.room, { local: i === 0 });
+    p.auth(ticket);
+    p.ready();
+    return p;
+  });
+  assert.equal(relayPlayers[0].signals("relay").length, 1);
+  relayPlayers[1].input(1, GO);
+  assert.equal(previews(relayPlayers[0]).at(-1).signal, "preview:1:10:20:0");
+  assert.equal(previews(relayPlayers[0]).at(-1).seat, 1);
+  assert.equal(previews(relayPlayers[0]).at(-1).tick, 1);
+  assert.equal(previews(relayPlayers[2]).at(-1).matchId, ROOM);
+  assert.equal(previews(relayPlayers[1]).length, 0);
+
+  const meshed = boot(t, 3);
+  const meshPlayers = joinPeer(meshed.room, meshed.tickets);
+  meshPlayers[1].input(1, GO);
+  for (const p of meshPlayers) assert.equal(previews(p).length, 0);
+
+  const cascaded = boot(t, 3);
+  cascaded.room.stop();
+  const cascadeEnded = [];
+  const cascadeRoom = peerRoom({
+    count: 3, room: ROOM, release: RELEASE, tickets: cascaded.tickets,
+    cascadeMode: () => "wan", onEnd: () => cascadeEnded.push(true),
+  });
+  t.after(() => cascadeRoom.stop());
+  const cascadePlayers = cascaded.tickets.map((ticket, i) => {
+    const p = player(cascadeRoom, { local: i === 0 });
+    p.auth(ticket);
+    p.conn.receive(p.codec.encode({ type: "signal", signal: "peer", tick: 2 }));
+    return p;
+  });
+  assert.equal(cascadePlayers[0].signals("cascade:mesh:start:").length, 1);
+  cascadePlayers[1].input(1, GO);
+  for (const p of cascadePlayers) assert.equal(previews(p).length, 0);
+  assert.equal(cascadePlayers[0].signals("cascade:mesh:input").length, 1);
+  assert.equal(cascadeEnded.length, 0);
+});
+
+test("preview waits until the room starts and ignores malformed injected hints", (t) => {
+  const { clock, room, tickets, ended } = boot(t, 2);
+  const host = player(room, { local: true });
+  const guest = player(room);
+  host.auth(tickets[0]);
+  guest.auth(tickets[1]);
+  host.ready();
+  host.input(1, GO);
+  assert.equal(previews(guest).length, 0);
+  guest.ready();
+  host.input(2, { steer: 11, gas: 21, brake: 0, hand: 0 });
+  assert.equal(previews(guest).at(-1).signal, "preview:2:11:21:0");
+  guest.signal({ signal: "preview:3:12:22:0", seat: 0, tick: 1, matchId: ROOM });
+  guest.signal({ signal: "preview:nope", seat: 1, tick: 1 });
+  guest.signal({ signal: "preview:3:1001:0:0", seat: 1, tick: 1 });
+  assert.equal(previews(host).length, 0);
+  assert.equal(previews(guest).length, 1);
+  clock.advance(PERIOD);
+  assert.deepEqual(host.states()[0].view.axes.slice(0, 4), [11, 21, 0, 0]);
+  assert.equal(ended.length, 0);
+});
+
+test("mesh timeout fallback resumes sequencer previews without ending", (t) => {
+  const { clock, room, tickets, ended } = boot(t, 3);
+  const players = joinPeer(room, tickets);
+  players[1].input(1, GO);
+  for (const p of players) assert.equal(previews(p).length, 0);
+  clock.advance(9000);
+  assert.equal(players[0].signals("relay").length, 1);
+  players[1].input(2, { steer: 30, gas: 40, brake: 1, hand: 0 });
+  assert.equal(previews(players[0]).at(-1).signal, "preview:2:30:40:1");
+  assert.equal(previews(players[0]).at(-1).seat, 1);
+  assert.equal(previews(players[2]).at(-1).tick, 1);
+  assert.equal(previews(players[1]).length, 0);
+  clock.advance(PERIOD);
+  assert.deepEqual(players[0].states()[0].view.axes.slice(4, 8), [30, 40, 1, 0]);
+  assert.equal(ended.length, 0);
+});
+
+test("eight seats fan previews to every other seat and keep hand off the hint", (t) => {
+  const { clock, room, tickets, ended } = boot(t, 8);
+  const players = joinAll(room, tickets);
+  players[7].input(1, { steer: -5, gas: 6, brake: 7, hand: 8 });
+  for (let i = 0; i < 7; i++) {
+    const hint = previews(players[i]).at(-1);
+    assert.equal(hint.signal, "preview:1:-5:6:7");
+    assert.equal(hint.seat, 7);
+    assert.equal(hint.tick, 1);
+    assert.equal(hint.matchId, ROOM);
+  }
+  assert.equal(previews(players[7]).length, 0);
+  clock.advance(PERIOD);
+  assert.deepEqual(players[0].states()[0].view.axes.slice(28), [-5, 6, 7, 8]);
+  assert.equal(ended.length, 0);
+});
+
+test("elected two-seat owner still receives sequencer previews from the hub", (t) => {
+  const { clock, room, tickets, ended } = boot(t, 2);
+  const host = player(room, { local: true });
+  const guest = player(room);
+  host.auth(tickets[0]);
+  guest.auth(tickets[1]);
+  host.ready(45);
+  guest.ready(8);
+  assert.equal(host.messages().at(-1).signal, "owner");
+  assert.equal(host.messages().at(-1).seat, 1);
+  host.input(1, GO);
+  assert.equal(previews(guest).at(-1).signal, "preview:1:10:20:0");
+  assert.equal(previews(guest).at(-1).seat, 0);
+  assert.equal(previews(host).length, 0);
+  guest.signal({ signal: "step", tick: 1, view: { axes: [1, 0] } });
+  assert.deepEqual(host.states()[0].view.axes.slice(0, 4), [10, 20, 0, 0]);
+  assert.equal(ended.length, 0);
+  clock.advance(PERIOD);
+});

@@ -54,6 +54,8 @@ impl Driver {
         let mut tick = 0u64;
         let mut generation = 1;
         let mut quality = ConfirmationQuality::default();
+        let mut hints = PreviewBook::default();
+        hints.reset(count, 1);
         let mut axes = vec![0; 4 * count as usize];
         loop {
             let wake = clock
@@ -147,11 +149,24 @@ impl Driver {
                                 })?;
                             }
                             _ if local.is_none() => return Err(RoomError::Protocol),
+                            "signal" if signal.starts_with("preview:") => {
+                                accept_arena_preview(
+                                    &f,
+                                    &admission.room,
+                                    count,
+                                    local.ok_or(RoomError::Protocol)?,
+                                    tick,
+                                    generation,
+                                    &mut hints,
+                                    &mut emit,
+                                )?;
+                            }
                             "signal" if pair && signal == "host" && f["tick"] == tick => {
                                 let next_generation =
                                     f["seq"].as_u64().ok_or(RoomError::Protocol)?;
                                 if next_generation != generation {
                                     quality = ConfirmationQuality::default();
+                                    hints.reset(count, next_generation);
                                 }
                                 generation = next_generation;
                                 let owner = seat()?;
@@ -187,12 +202,22 @@ impl Driver {
                                 let c = clock.as_mut().ok_or(RoomError::Protocol)?;
                                 if c.is_owner() {
                                     let s = seat()?;
-                                    input(
-                                        c,
-                                        s,
-                                        c.input_seq(s).map_err(|_| RoomError::Protocol)? + 1,
-                                        &f["payload"],
-                                    )?;
+                                    let n = c.input_seq(s).map_err(|_| RoomError::Protocol)? + 1;
+                                    let previous = seat_driving(c.axes(), s);
+                                    input(c, s, n, &f["payload"])?;
+                                    if Some(s) != local {
+                                        emit_pair_preview(
+                                            s,
+                                            n,
+                                            tick,
+                                            generation,
+                                            previous,
+                                            &f["payload"],
+                                            local.ok_or(RoomError::Protocol)?,
+                                            &mut hints,
+                                            &mut emit,
+                                        )?;
+                                    }
                                 }
                             }
                             "signal" if pair && signal == "departed" && f["tick"] == tick => {
@@ -256,6 +281,78 @@ impl Driver {
             }
         }
     }
+}
+
+fn seat_driving(axes: &[i32], seat: u8) -> [i32; 4] {
+    let base = 4 * usize::from(seat);
+    [
+        axes.get(base).copied().unwrap_or(0),
+        axes.get(base + 1).copied().unwrap_or(0),
+        axes.get(base + 2).copied().unwrap_or(0),
+        0,
+    ]
+}
+
+fn accept_arena_preview(
+    frame: &Value,
+    match_id: &str,
+    count: u8,
+    local: u8,
+    now_tick: u64,
+    generation: u64,
+    hints: &mut PreviewBook,
+    emit: &mut impl FnMut(Event) -> Result<(), RoomError>,
+) -> Result<(), RoomError> {
+    if frame.get("matchId") != Some(&json!(match_id)) {
+        return Ok(());
+    }
+    let Some(seat) = frame["seat"].as_u64().filter(|n| *n < u64::from(count)) else {
+        return Ok(());
+    };
+    let Some(tick) = frame["tick"].as_u64() else {
+        return Ok(());
+    };
+    let Some(signal) = frame["signal"].as_str() else {
+        return Ok(());
+    };
+    let Some((seq, axes)) = parse_preview(signal) else {
+        return Ok(());
+    };
+    if let Some(event) = hints.accept(local, seat as u8, tick, seq, axes, now_tick, generation) {
+        emit(event)?;
+    }
+    Ok(())
+}
+
+fn emit_pair_preview(
+    seat: u8,
+    seq: u64,
+    now_tick: u64,
+    generation: u64,
+    previous: [i32; 4],
+    payload: &Value,
+    local: u8,
+    hints: &mut PreviewBook,
+    emit: &mut impl FnMut(Event) -> Result<(), RoomError>,
+) -> Result<(), RoomError> {
+    let Some(axes) = preview_axes_from_payload(payload) else {
+        return Ok(());
+    };
+    if previous[0] == axes[0] && previous[1] == axes[1] && previous[2] == axes[2] {
+        return Ok(());
+    }
+    if let Some(event) = hints.accept(
+        local,
+        seat,
+        now_tick.saturating_add(1),
+        seq,
+        axes,
+        now_tick,
+        generation,
+    ) {
+        emit(event)?;
+    }
+    Ok(())
 }
 
 /// Parse an Arena admission body into a room id and tickets, creator first.
@@ -372,5 +469,104 @@ mod tests {
         assert!(parse_arena_admission(duplicate.as_bytes(), 2).is_err());
         let dup_group = format!(r#"{{"room":"{ROOM}","tickets":["{T0}","{T1}","{T0}"]}}"#);
         assert!(parse_arena_admission(dup_group.as_bytes(), 3).is_err());
+    }
+
+    #[test]
+    fn arena_preview_accepts_server_hints_and_pair_remote_input() {
+        let mut hints = PreviewBook::default();
+        hints.reset(2, 1);
+        let mut events = Vec::new();
+        accept_arena_preview(
+            &json!({
+                "type":"signal",
+                "matchId": ROOM,
+                "seat": 0,
+                "tick": 1,
+                "signal": "preview:1:10:20:0"
+            }),
+            ROOM,
+            2,
+            1,
+            0,
+            1,
+            &mut hints,
+            &mut |event| {
+                events.push(event);
+                Ok(())
+            },
+        )
+        .unwrap();
+        emit_pair_preview(
+            0,
+            2,
+            0,
+            1,
+            [10, 20, 0, 0],
+            &json!({"steer":11,"gas":21,"brake":0,"hand":40}),
+            1,
+            &mut hints,
+            &mut |event| {
+                events.push(event);
+                Ok(())
+            },
+        )
+        .unwrap();
+        accept_arena_preview(
+            &json!({
+                "type":"signal",
+                "matchId": ROOM,
+                "seat": 1,
+                "tick": 1,
+                "signal": "preview:3:1:2:3"
+            }),
+            ROOM,
+            2,
+            1,
+            0,
+            1,
+            &mut hints,
+            &mut |event| {
+                events.push(event);
+                Ok(())
+            },
+        )
+        .unwrap();
+        accept_arena_preview(
+            &json!({
+                "type":"signal",
+                "matchId": "other",
+                "seat": 0,
+                "tick": 1,
+                "signal": "preview:4:4:5:6"
+            }),
+            ROOM,
+            2,
+            1,
+            0,
+            1,
+            &mut hints,
+            &mut |event| {
+                events.push(event);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            events,
+            [
+                Event::Preview {
+                    seat: 0,
+                    tick: 1,
+                    seq: 1,
+                    axes: [10, 20, 0, 0],
+                },
+                Event::Preview {
+                    seat: 0,
+                    tick: 1,
+                    seq: 2,
+                    axes: [11, 21, 0, 0],
+                },
+            ]
+        );
     }
 }

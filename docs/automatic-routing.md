@@ -59,3 +59,92 @@ the roster allowed it, without waiting for quality probes.
 
 Late answers, the quality timer, and edge close cannot drop simulation
 frames. After commit, leftover `quality:*` payloads are discarded.
+
+## Native WAN admission under 8-seat contention
+
+Concurrent native WAN joins at eight seats run on the cascade worker's
+`current_thread` runtime. Two historic guest disconnects occurred during
+registration. A previous native test binary passed 12 loops despite those
+two disconnects. There is no empirical proof that the queue or scheduling
+items below caused those failures. Current sources in this checkout have
+not been compiled here, so this section records source constraints and
+working hypotheses only. Gameplay frames, broker wire v1, and the quality
+messages above stay the same.
+
+### Hypotheses
+
+These items are working hypotheses about an 8-seat burst. They are not
+confirmed causes of the historic disconnects.
+
+`SignalSession` events may need more depth than the native-channel
+`PENDING_QUEUE` of 32. Seven concurrent guests can each emit accept,
+hello, and ICE. A full queue would fail closed with `QueueFull`.
+
+Unbudgeted ICE and mesh-event work on the same runtime thread may delay
+inbound `cascade:hello:*` and command reads. A hello that arrived after
+the roster filled could then meet a closed admission gate.
+
+A retried hello on an already seated WAN slot may have been treated as a
+failed admit. Slow or reordered guests that resent the same hello during
+registration would then leave before ICE.
+
+Native WAN-only start from roster `full()` alone may begin negotiation
+before every broker slot `1..count-1` has a hello edge. Browser
+`beginCascade` waits for those hellos.
+
+### Bounded queues
+
+Session admission events use `ADMISSION_QUEUE`, equal to
+`SIGNAL_QUEUE * MAX_SEATS` (512). `PENDING_QUEUE` remains 32 for the
+native channel. Cascade command and inbound queues use the same 512 cap.
+Each WAN edge bounds pending ICE and mesh events at
+`CASCADE_INBOUND_QUEUE` (512). The play-driver mesh hold uses
+`MESH_PENDING_CAP` of 512. Overflow still fails closed: `BoundedQueue`
+rejects the extra item, `collect_events` returns `QueueFull`, and a full
+edge ICE or event queue returns `RoomError::QueueFull`.
+
+### Edge servicing
+
+After each `select!`, the host and each guest call `refill_edge` with the
+room relay bool. That drain enqueues bounded ICE and events. Host turns
+then service at most `EDGE_SERVICE_BUDGET` (`PENDING_QUEUE / 2`, 16) ICE
+signals and mesh events, round-robin across WAN slots, then yield so the
+next `select!` can read hellos and commands. Guests apply the same budget
+to their single edge. Remaining work wakes the loop.
+
+Mesh bootstrap relays drained `SendSignal` items through
+`fair_signal_refs`, which round-robins those signals by seat and keeps
+every drained signal. That helper orders mesh payloads. Admission ICE
+budgeting is the separate `EDGE_SERVICE_BUDGET` path above.
+
+### Hello and roster invariants
+
+Broker slots address signaling sockets. The host roster assigns simulation
+seats.
+
+A `cascade:hello:*` is accepted only for slot `1..count-1` with a valid
+consent code while the roster still has a free seat and negotiation has
+not started. Duplicate hellos on an already seated slot or existing edge
+are ignored. Invalid codes, excess slots, a full roster, and hellos after
+negotiation starts are rejected with `leave`. A pre-negotiation broker
+close frees the WAN seat so a later hello on that slot can admit.
+Negotiation starts only when `cascade_ready_to_negotiate` is true.
+
+### Native and browser parity
+
+WAN-only native rooms require a hello edge on every broker slot
+`1..count-1` and a matching roster seat, matching browser `beginCascade`.
+Mixed LAN and WAN rooms still start from a full native roster, because
+LAN seats never send a WAN hello. Browser cascade remains WAN-broker
+only. Duplicate hellos on an admitted browser edge are ignored the same
+way.
+
+### Preserved deadlines and security
+
+Registration stays 12 seconds (`REGISTRATION_MS`). Cascade admission
+stays 42 seconds (`ADMISSION_TIMEOUT`). Quality comparison stays one
+1000 ms wakeup. ICE fallback stays the existing 6500 ms attempt. These
+limits stay fail-closed: each timeout is one scheduled wakeup. The
+invitation still cannot supply the WAN URL or relay policy. Invalid
+hellos, queue overflow, and post-seal excess joins still leave or close.
+Quality frames still never enter simulation.

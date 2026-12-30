@@ -185,6 +185,10 @@ impl Driver {
         let mut election = None;
         let mut input_seq = 0;
         let mut quality = ConfirmationQuality::default();
+        let mut hints = PreviewBook::default();
+        let mut hinted = PreviewOut::default();
+        hints.reset(count, 1);
+        hinted.reset(1);
         let mut seq = MatchSequencer::new(count, 1).map_err(|_| RoomError::Protocol)?;
         let mut deadline = Some(
             start
@@ -317,6 +321,8 @@ impl Driver {
                         }
                         seq = MatchSequencer::with_local(count, 1, seat, 0)
                             .map_err(|_| RoomError::Protocol)?;
+                        hints.reset(count, 1);
+                        hinted.reset(1);
                         if creator {
                             deadline = None;
                         }
@@ -347,13 +353,33 @@ impl Driver {
                     RoomEvent::Frame {
                         seat,
                         bytes,
-                        latest: false,
+                        latest,
                         ..
                     } => {
                         if seat >= count {
                             return Err(RoomError::Protocol);
                         }
                         if election.is_some() || roster & (1 << seat) == 0 {
+                            continue;
+                        }
+                        if latest {
+                            if started && local != owner {
+                                receive_owner_preview(
+                                    &mut codec,
+                                    &bytes,
+                                    &id,
+                                    count,
+                                    local,
+                                    owner,
+                                    seat,
+                                    direct,
+                                    lan,
+                                    seq.tick(),
+                                    seq.generation(),
+                                    &mut hints,
+                                    &mut emit,
+                                )?;
+                            }
                             continue;
                         }
                         if let Some(link) = cascade_link {
@@ -415,6 +441,25 @@ impl Driver {
                             }
                         }
                         let msg = codec.decode(&bytes).map_err(|_| RoomError::Protocol)?;
+                        if preview_signal_frame(&msg) {
+                            if started && local != owner {
+                                accept_owner_preview(
+                                    &msg,
+                                    &id,
+                                    count,
+                                    local,
+                                    owner,
+                                    seat,
+                                    direct,
+                                    lan,
+                                    seq.tick(),
+                                    seq.generation(),
+                                    &mut hints,
+                                    &mut emit,
+                                )?;
+                            }
+                            continue;
+                        }
                         if msg.get("matchId").is_some_and(|v| v != &id) {
                             return Err(RoomError::Protocol);
                         }
@@ -462,6 +507,8 @@ impl Driver {
                                         local = seat;
                                         seq = MatchSequencer::with_local(count, 1, local, 0)
                                             .map_err(|_| RoomError::Protocol)?;
+                                        hints.reset(count, 1);
+                                        hinted.reset(1);
                                         emit(Event::Admitted {
                                             seat: local,
                                             count,
@@ -502,7 +549,28 @@ impl Driver {
                             {
                                 continue;
                             }
+                            let previous = seat_driving(seq.axes(), seat);
                             input(&mut seq, seat, n, &msg["payload"])?;
+                            if started {
+                                publish_accepted_preview(
+                                    &mut codec,
+                                    &id,
+                                    count,
+                                    local,
+                                    seat,
+                                    n,
+                                    seq.tick(),
+                                    seq.generation(),
+                                    previous,
+                                    &msg["payload"],
+                                    roster,
+                                    &mut hints,
+                                    &mut hinted,
+                                    overlay.as_mut(),
+                                    &send,
+                                    &mut emit,
+                                )?;
+                            }
                         } else if kind == "state" && local != owner && sent_ready {
                             if direct && count > 2 && seat != owner {
                                 // Packets already queued on a superseded authority edge
@@ -575,6 +643,8 @@ impl Driver {
                         election = None;
                         input_seq = 0;
                         last = last.or(last_sent);
+                        hints.reset(count, generation);
+                        hinted.reset(generation);
                     }
                     RoomEvent::Failed(_) | RoomEvent::Closed | RoomEvent::PeerClosed { .. }
                         if overlay.as_ref().is_some_and(PlayMesh::active) =>
@@ -668,7 +738,26 @@ impl Driver {
                         input_seq += 1;
                         let payload = controls(&axes);
                         if local == owner {
+                            let previous = seat_driving(seq.axes(), local);
                             input(&mut seq, local, input_seq, &payload)?;
+                            publish_accepted_preview(
+                                &mut codec,
+                                &id,
+                                count,
+                                local,
+                                local,
+                                input_seq,
+                                seq.tick(),
+                                seq.generation(),
+                                previous,
+                                &payload,
+                                roster,
+                                &mut hints,
+                                &mut hinted,
+                                overlay.as_mut(),
+                                &send,
+                                &mut emit,
+                            )?;
                         } else {
                             send(
                                 owner,
@@ -699,6 +788,150 @@ enum PlayTransport {
     Listener(LanRoom),
     Session(RoomSession),
     Cascade(super::cascade::CascadeLink),
+}
+
+fn preview_signal_frame(msg: &Value) -> bool {
+    msg["type"] == "signal"
+        && msg["signal"]
+            .as_str()
+            .is_some_and(|signal| signal.starts_with("preview:"))
+}
+
+fn seat_driving(axes: &[i32], seat: u8) -> [i32; 4] {
+    let base = 4 * usize::from(seat);
+    [
+        axes.get(base).copied().unwrap_or(0),
+        axes.get(base + 1).copied().unwrap_or(0),
+        axes.get(base + 2).copied().unwrap_or(0),
+        0,
+    ]
+}
+
+fn guest_trusts_preview(from: u8, owner: u8, local: u8, direct: bool, count: u8, lan: bool) -> bool {
+    if local == owner {
+        return false;
+    }
+    if direct && count > 2 && !lan {
+        return from == owner;
+    }
+    from == owner || from == 0
+}
+
+fn receive_owner_preview(
+    codec: &mut Codec,
+    bytes: &[u8],
+    id: &str,
+    count: u8,
+    local: u8,
+    owner: u8,
+    from: u8,
+    direct: bool,
+    lan: bool,
+    now_tick: u64,
+    generation: u64,
+    hints: &mut PreviewBook,
+    emit: &mut impl FnMut(Event) -> Result<(), RoomError>,
+) -> Result<(), RoomError> {
+    let Ok(msg) = codec.decode(bytes) else {
+        return Ok(());
+    };
+    accept_owner_preview(
+        &msg, id, count, local, owner, from, direct, lan, now_tick, generation, hints, emit,
+    )
+}
+
+fn accept_owner_preview(
+    msg: &Value,
+    id: &str,
+    count: u8,
+    local: u8,
+    owner: u8,
+    from: u8,
+    direct: bool,
+    lan: bool,
+    now_tick: u64,
+    generation: u64,
+    hints: &mut PreviewBook,
+    emit: &mut impl FnMut(Event) -> Result<(), RoomError>,
+) -> Result<(), RoomError> {
+    if !preview_signal_frame(msg)
+        || msg.get("matchId") != Some(&json!(id))
+        || !guest_trusts_preview(from, owner, local, direct, count, lan)
+    {
+        return Ok(());
+    }
+    let Some(seat) = msg["seat"].as_u64().filter(|n| *n < u64::from(count)) else {
+        return Ok(());
+    };
+    let Some(tick) = msg["tick"].as_u64() else {
+        return Ok(());
+    };
+    let Some(signal) = msg["signal"].as_str() else {
+        return Ok(());
+    };
+    let Some((seq, axes)) = parse_preview(signal) else {
+        return Ok(());
+    };
+    if let Some(event) = hints.accept(
+        local,
+        seat as u8,
+        tick,
+        seq,
+        axes,
+        now_tick,
+        generation,
+    ) {
+        emit(event)?;
+    }
+    Ok(())
+}
+
+fn publish_accepted_preview(
+    codec: &mut Codec,
+    id: &str,
+    count: u8,
+    local: u8,
+    seat: u8,
+    seq_n: u64,
+    now_tick: u64,
+    generation: u64,
+    previous: [i32; 4],
+    payload: &Value,
+    roster: u8,
+    hints: &mut PreviewBook,
+    hinted: &mut PreviewOut,
+    mut overlay: Option<&mut PlayMesh>,
+    send: &impl Fn(u8, Vec<u8>, Option<&mut PlayMesh>) -> Result<(), RoomError>,
+    emit: &mut impl FnMut(Event) -> Result<(), RoomError>,
+) -> Result<(), RoomError> {
+    let Some(axes) = preview_axes_from_payload(payload) else {
+        return Ok(());
+    };
+    if previous[0] == axes[0] && previous[1] == axes[1] && previous[2] == axes[2] {
+        return Ok(());
+    }
+    let Some(axes) = hinted.take_changed(seat, axes, now_tick, generation) else {
+        return Ok(());
+    };
+    let tick = now_tick.saturating_add(1);
+    if seat != local {
+        if let Some(event) = hints.accept(local, seat, tick, seq_n, axes, now_tick, generation) {
+            emit(event)?;
+        }
+    }
+    let Some(packet) = preview_packet(id, seat, tick, seq_n, axes) else {
+        return Ok(());
+    };
+    let Ok(bytes) = codec.encode(&packet) else {
+        return Ok(());
+    };
+    for dest in 0..count {
+        if dest == local || dest == seat || roster & (1 << dest) == 0 {
+            continue;
+        }
+        let _ = send(dest, bytes.clone(), overlay.as_deref_mut());
+    }
+    Ok(())
 }
 
 fn reconcile(
@@ -762,5 +995,17 @@ mod tests {
         assert!(guest.accept_state(&step).is_err());
         step.generation = 2;
         guest.accept_state(&step).unwrap();
+    }
+
+    #[test]
+    fn guests_trust_owner_or_admission_host_preview_sources() {
+        assert!(guest_trusts_preview(0, 0, 1, true, 2, false));
+        assert!(!guest_trusts_preview(1, 0, 1, true, 2, false));
+        assert!(!guest_trusts_preview(0, 0, 0, true, 2, false));
+        assert!(guest_trusts_preview(0, 0, 2, false, 3, false));
+        assert!(!guest_trusts_preview(1, 0, 2, true, 3, false));
+        assert!(guest_trusts_preview(1, 1, 2, true, 3, false));
+        assert!(guest_trusts_preview(0, 1, 2, true, 3, true));
+        assert!(!guest_trusts_preview(2, 1, 2, true, 3, true));
     }
 }

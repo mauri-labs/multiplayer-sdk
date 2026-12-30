@@ -35,6 +35,10 @@ pub const RENDEZVOUS_MAX_FRAME: usize = 2 + PEER_ROOM_MAX_PAYLOAD;
 pub const MIN_SEATS: u8 = 2;
 /// Maximum approved race seats.
 pub const MAX_SEATS: u8 = 8;
+/// Multiplexed rendezvous admission/signal event queue. Every [`MAX_SEATS`]
+/// seat may occupy its [`SIGNAL_QUEUE`] allowance during a concurrent WAN
+/// registration burst; overflow still fails closed.
+pub const ADMISSION_QUEUE: usize = SIGNAL_QUEUE * MAX_SEATS as usize;
 /// Peer-room / rendezvous release and similar identifiers.
 pub const MAX_RELEASE_CHARS: usize = 128;
 /// ICE servers per configuration (`ice-config.js`).
@@ -280,6 +284,10 @@ impl<T> BoundedQueue<T> {
 
     pub fn signals() -> Self {
         Self::new(SIGNAL_QUEUE)
+    }
+
+    pub fn admission() -> Self {
+        Self::new(ADMISSION_QUEUE)
     }
 
     pub fn cap(&self) -> usize {
@@ -1485,6 +1493,7 @@ mod tests {
         assert_eq!(NATIVE_CHANNEL_MAX_OUT, 65_536);
         assert_eq!(PENDING_QUEUE, 32);
         assert_eq!(SIGNAL_QUEUE, 64);
+        assert_eq!(ADMISSION_QUEUE, SIGNAL_QUEUE * MAX_SEATS as usize);
         assert_eq!(MIN_SEATS, 2);
         assert_eq!(MAX_SEATS, 8);
         assert_eq!(grid_schema()["Input"]["steer"][1], "sint32");
@@ -1609,6 +1618,13 @@ mod tests {
             signals.try_push(i as u8).unwrap();
         }
         assert_eq!(signals.try_push(1), Err(TransportError::QueueFull));
+
+        let mut admission = BoundedQueue::<u8>::admission();
+        for i in 0..ADMISSION_QUEUE {
+            admission.try_push((i % 251) as u8).unwrap();
+        }
+        assert_eq!(admission.try_push(1), Err(TransportError::QueueFull));
+        assert_eq!(admission.cap(), ADMISSION_QUEUE);
     }
 
     #[test]

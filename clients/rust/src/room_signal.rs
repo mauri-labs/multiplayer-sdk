@@ -1425,7 +1425,7 @@ impl SignalSession {
             config,
             signal,
             socket: None,
-            events: BoundedQueue::pending(),
+            events: BoundedQueue::admission(),
         };
         session.collect_events()?;
         session.drive_commands().await?;
@@ -1620,7 +1620,11 @@ impl SignalSession {
     }
 
     fn collect_events(&mut self) -> Result<(), SignalError> {
-        for event in self.signal.drain_events() {
+        let drained = self.signal.drain_events();
+        if self.events.len().saturating_add(drained.len()) > self.events.cap() {
+            return Err(TransportError::QueueFull.into());
+        }
+        for event in drained {
             // Browser guests send controls on change only. A constant input
             // is not evidence of disconnection. Live sockets and ICE deliver
             // explicit close/failure events, including transport timeouts.
@@ -1931,7 +1935,7 @@ pub fn rendezvous_config(
 pub(crate) mod tests {
     use super::*;
     use crate::room_clock::{Clock, ManualClock, TimerKind, LIVENESS_MS, RECONNECT_INITIAL_MS};
-    use crate::room_transport::{ARENA_JSON, SIGNAL_QUEUE};
+    use crate::room_transport::{ADMISSION_QUEUE, ARENA_JSON, PENDING_QUEUE, SIGNAL_QUEUE};
 
     const ROOM: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
     const TICKET: &str = "123e4567-e89b-42d3-a456-426614174000";
@@ -2147,6 +2151,144 @@ pub(crate) mod tests {
         assert_eq!(client.pop_signal(), Some(vec![0]));
         client.push_signal(vec![99]).unwrap();
         assert_eq!(client.signal_queue_len(), 64);
+    }
+
+    fn cascade_signal_session(count: u8, creator: bool) -> SignalSession {
+        let config = loopback_config(count);
+        let mut signal = RoomSignal::system(config.clone(), creator, 0).unwrap();
+        signal.multiplexed = true;
+        signal.start().unwrap();
+        let _ = signal.drain_commands();
+        let _ = signal.drain_outbound();
+        SignalSession {
+            config,
+            signal,
+            socket: None,
+            events: BoundedQueue::admission(),
+        }
+    }
+
+    fn take_session_events(session: &mut SignalSession) -> Vec<SignalEvent> {
+        let mut events = Vec::new();
+        while let Some(event) = session.events.pop() {
+            events.push(event);
+        }
+        events
+    }
+
+    fn signal_frame(slot: u8, text: &str) -> Vec<u8> {
+        let mut frame = vec![KIND_SIGNAL, slot];
+        frame.extend_from_slice(&encode_arena_signal(text).unwrap());
+        frame
+    }
+
+    #[test]
+    fn eight_seat_burst_signaling_is_delivered_without_queue_full() {
+        let mut session = cascade_signal_session(MAX_SEATS, true);
+        assert_eq!(session.events.cap(), ADMISSION_QUEUE);
+        assert!(ADMISSION_QUEUE > PENDING_QUEUE);
+        assert_eq!(ADMISSION_QUEUE, SIGNAL_QUEUE * MAX_SEATS as usize);
+
+        session.signal.on_open(Some(ARENA_PROTOBUF)).unwrap();
+        session.signal.on_binary(&[KIND_ACCEPT, 0]).unwrap();
+
+        let guests = usize::from(MAX_SEATS - 1);
+        let signals_per_guest = 8usize;
+        for slot in 1..MAX_SEATS {
+            session.signal.on_binary(&[KIND_ACCEPT, slot]).unwrap();
+            session
+                .signal
+                .on_binary(&signal_frame(slot, &format!("cascade:hello:auto-{slot}")))
+                .unwrap();
+            for index in 0..signals_per_guest {
+                session
+                    .signal
+                    .on_binary(&signal_frame(
+                        slot,
+                        &format!("rtc:candidate:{slot}:{index}"),
+                    ))
+                    .unwrap();
+            }
+        }
+
+        session
+            .collect_events()
+            .expect("8-seat burst must fit the admission queue");
+
+        let delivered = take_session_events(&mut session);
+        assert!(
+            delivered.len() > PENDING_QUEUE,
+            "8-seat registration burst must exceed the legacy pending cap"
+        );
+        assert!(delivered.len() <= ADMISSION_QUEUE);
+        assert!(delivered
+            .iter()
+            .any(|event| matches!(event, SignalEvent::Admitted { slot: 0 })));
+        for slot in 1..MAX_SEATS {
+            assert!(
+                delivered
+                    .iter()
+                    .any(|event| matches!(event, SignalEvent::PeerReady { slot: ready } if *ready == slot)),
+                "missing PeerReady for seat {slot}"
+            );
+            assert!(
+                delivered.iter().any(|event| matches!(
+                    event,
+                    SignalEvent::MeshSignal { slot: from, text }
+                        if *from == slot && text == &format!("cascade:hello:auto-{slot}")
+                )),
+                "missing hello for seat {slot}"
+            );
+            let ice = delivered
+                .iter()
+                .filter(|event| {
+                    matches!(
+                        event,
+                        SignalEvent::MeshSignal { slot: from, text }
+                            if *from == slot && text.starts_with("rtc:candidate:")
+                    )
+                })
+                .count();
+            assert_eq!(ice, signals_per_guest);
+        }
+        assert_eq!(
+            delivered
+                .iter()
+                .filter(|event| matches!(event, SignalEvent::MeshSignal { text, .. } if text.starts_with("cascade:hello:")))
+                .count(),
+            guests
+        );
+        assert!(session.events.is_empty());
+        assert_ne!(session.phase(), SignalPhase::Closed);
+    }
+
+    #[test]
+    fn session_event_queue_rejects_overflow_at_admission_cap() {
+        let mut session = cascade_signal_session(MAX_SEATS, true);
+        session.signal.on_open(Some(ARENA_PROTOBUF)).unwrap();
+        session.signal.on_binary(&[KIND_ACCEPT, 0]).unwrap();
+        session.collect_events().unwrap();
+        let _ = take_session_events(&mut session);
+
+        for _ in 0..ADMISSION_QUEUE {
+            session
+                .events
+                .try_push(SignalEvent::PeerReady { slot: 1 })
+                .unwrap();
+        }
+        assert_eq!(session.events.len(), ADMISSION_QUEUE);
+        assert_eq!(
+            session.events.try_push(SignalEvent::Closed),
+            Err(TransportError::QueueFull)
+        );
+
+        session.signal.on_binary(&[KIND_ACCEPT, 1]).unwrap();
+        assert_eq!(
+            session.collect_events(),
+            Err(TransportError::QueueFull.into())
+        );
+        assert_eq!(session.events.len(), ADMISSION_QUEUE);
+        assert_eq!(session.events.cap(), ADMISSION_QUEUE);
     }
 
     #[test]

@@ -14,6 +14,8 @@ const MAX_PENDING = 16, MAX_ATTACH = 16;
 const MAX_TICKET = 256, MAX_ID = 128, MAX_TICK = 108000;
 const MESH_MS = 9000, DRAIN_MS = 9000, MAX_EDGE = 12000, MAX_ROUTE = 64;
 const EDGE = /^edge:1:([0-7]):(rtc:.+)$/s;
+const PREVIEW = /^preview:/;
+const PREVIEW_OK = /^preview:[1-9][0-9]*:(-?(?:0|[1-9][0-9]*)):(-?(?:0|[1-9][0-9]*)):(?:0|[1-9][0-9]*)$/;
 
 function validId(value) {
   return typeof value === "string" && value.length > 0 && value.length <= MAX_ID &&
@@ -51,6 +53,22 @@ function schemaCopy() {
 
 function copyAxes(held, count) {
   return held.slice(0, 4 * count);
+}
+
+function sameDriving(prev, axes) {
+  return prev[0] === axes[0] && prev[1] === axes[1] && prev[2] === axes[2];
+}
+
+function axisOk(value, lo, hi) {
+  return Number.isSafeInteger(value) && value >= lo && value <= hi;
+}
+
+function previewSignal(seq, axes) {
+  if (!Number.isSafeInteger(seq) || seq < 1) return null;
+  const steer = axes[0], gas = axes[1], brake = axes[2];
+  if (!axisOk(steer, -1000, 1000) || !axisOk(gas, -1000, 1000) || !axisOk(brake, 0, 1000)) return null;
+  const signal = "preview:" + seq + ":" + steer + ":" + gas + ":" + brake;
+  return PREVIEW_OK.test(signal) && String(seq) === signal.split(":")[1] ? signal : null;
 }
 
 export function peerRoom({ count, release, room, tickets, sharedTicket, cascadeMode, onStart, onEnd } = {}) {
@@ -377,6 +395,30 @@ export function peerRoom({ count, release, room, tickets, sharedTicket, cascadeM
     return conn.frames <= MAX_FRAMES + (owner && conn.seat === owner ? 75 : 0);
   }
 
+  function transmitHint(conn, message) {
+    if (ended || !conn || !conn.alive) return false;
+    let bytes;
+    try { bytes = conn.codec.encode(message); } catch { return false; }
+    if (!bytes.length || bytes.length > MAX_OUT) return false;
+    let ok;
+    try { ok = conn.send(bytes); } catch { return false; }
+    return ok !== false;
+  }
+
+  function hintDriving(seat, seq, prev, axes) {
+    // Speculative only: skip mesh/cascade hosts that already emit hints, and
+    // never let hint backpressure close the reliable authority path.
+    if (ended || !started || cascade || mesh || committed || tick >= MAX_TICK) return;
+    if (sameDriving(prev, axes)) return;
+    const signal = previewSignal(seq, axes);
+    if (!signal) return;
+    const packet = { type: "signal", matchId: room, seat, tick: tick + 1, signal };
+    for (let i = 0; i < count; i++) {
+      if (i === seat) continue;
+      transmitHint(seats[i], packet);
+    }
+  }
+
   function applyInput(conn, message) {
     if (!conn.ready) return;
     const seq = message.seq;
@@ -384,12 +426,14 @@ export function peerRoom({ count, release, room, tickets, sharedTicket, cascadeM
     conn.seq = seq;
     const p = message.payload;
     const axes = [p.steer, p.gas, p.brake, p.hand];
+    const prev = held.slice(4 * conn.seat, 4 * conn.seat + 3);
     held.splice(4 * conn.seat, 4, ...axes);
     if (count >= 3 && cascadeMode && conn.seat !== 0 && seats[0]?.meshRevision === 2 && !relayed) {
       if (!transmit(seats[0], { type: "signal", signal: CASCADE_MESH + "input", seat: conn.seat, seq,
         view: { axes } })) finish();
     }
     if (count < 3 && owner) forward(conn.seat);
+    hintDriving(conn.seat, seq, prev, axes);
   }
 
   function handle(conn, raw) {
@@ -469,6 +513,8 @@ export function peerRoom({ count, release, room, tickets, sharedTicket, cascadeM
       if (count < 3 && owner && conn.seat === owner) delegated(message);
       return;
     }
+    if (message.type === "signal" && typeof message.signal === "string" && PREVIEW.test(message.signal))
+      return;
     if (message.type === "input") {
       applyInput(conn, message);
       return;

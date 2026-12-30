@@ -16,6 +16,7 @@ export const DUEL_SCHEMA = {
 };
 const NEUTRAL = Object.freeze({ steer: 0, gas: 0, brake: 0, hand: 0 });
 const PERIOD = 1000 / 60, WINDOW = 8, HIGH_WATER = 16384, MAX_IN = 65536, MAX_OUT = 16384;
+const PREVIEW = /^preview:(0|[1-9][0-9]*):(-?(?:0|[1-9][0-9]*)):(-?(?:0|[1-9][0-9]*)):(0|[1-9][0-9]*)$/;
 
 function sameSchema(got) {
   if (!got) return false;
@@ -41,6 +42,20 @@ function copyInput(p) {
 function sameInput(a, b) {
   return a && b && a.steer === b.steer && a.gas === b.gas && a.brake === b.brake && a.hand === b.hand;
 }
+function sameDriving(a, b) {
+  return a && b && a.steer === b.steer && a.gas === b.gas && a.brake === b.brake;
+}
+function parsePreview(signal) {
+  const match = typeof signal === "string" ? PREVIEW.exec(signal) : null;
+  if (!match) return null;
+  const seq = Number(match[1]), steer = Number(match[2]), gas = Number(match[3]), brake = Number(match[4]);
+  if (String(seq) !== match[1] || String(steer) !== match[2] || String(gas) !== match[3] || String(brake) !== match[4])
+    return null;
+  if (!Number.isSafeInteger(seq) || seq < 1 || !axis(steer, -1000, 1000) || !axis(gas, -1000, 1000) ||
+      !axis(brake, 0, 1000))
+    return null;
+  return { seq, steer, gas, brake };
+}
 function bytesOf(data) {
   if (data instanceof ArrayBuffer) return new Uint8Array(data);
   if (data instanceof Uint8Array) return data;
@@ -57,7 +72,7 @@ function cleanUrl(wsUrl) {
 }
 
 export function connectDuel({ wsUrl, matchId, release, ticket, onSeat, onHost, onStep, onClose,
-  autoHost = false, direct = false, offlineContinuation = false, iceServers = [], relayOnly = false, onRoute, onDeparted, onWork, onPeerInput, onDesync,
+  autoHost = false, direct = false, offlineContinuation = false, iceServers = [], relayOnly = false, onRoute, onDeparted, onWork, onPeerInput, onPreview, onDesync,
   scheduler, resumeKey, onResumeKey } = {}) {
   if (typeof matchId !== "string" || !matchId || typeof release !== "string" || !release ||
       typeof ticket !== "string" || !ticket) throw TypeError("Invalid duel admission");
@@ -77,6 +92,7 @@ export function connectDuel({ wsUrl, matchId, release, ticket, onSeat, onHost, o
   let delegated = false, connected = false, solo = false;
   let timeline, lead, relayTick = 0, taking = false, resampling = false;
   let accepted = [0, 0], lastPair = [NEUTRAL, NEUTRAL], retry;
+  const previewSeq = [0, 0], previewDrive = [null, null];
   const localDigests = new Map(), remoteDigests = new Map();
   let sampledAt = -1;
   const pending = new Map(), beforeBarrier = [];
@@ -174,7 +190,28 @@ export function connectDuel({ wsUrl, matchId, release, ticket, onSeat, onHost, o
     pending.clear();
     sentLocal = retry = undefined;
     nextSeq = 1;
+    previewSeq[0] = previewSeq[1] = 0;
+    previewDrive[0] = previewDrive[1] = null;
     for (const msg of beforeBarrier.splice(0)) receiveCommand(msg);
+  }
+  function notePreview(from, seq, hintTick, input) {
+    if ((from !== 0 && from !== 1) || from === seat || ended || solo || !generation || !sentReady) return false;
+    if (!Number.isSafeInteger(seq) || seq < 1 || seq <= previewSeq[from]) return false;
+    if (!Number.isSafeInteger(hintTick) || hintTick !== tick + 1) return false;
+    if (!input || !axis(input.steer, -1000, 1000) || !axis(input.gas, -1000, 1000) || !axis(input.brake, 0, 1000))
+      return false;
+    previewSeq[from] = seq;
+    if (sameDriving(previewDrive[from] || NEUTRAL, input)) return false;
+    previewDrive[from] = { steer: input.steer, gas: input.gas, brake: input.brake };
+    try { onPreview?.({ seat: from, tick: hintTick, seq, axes: [input.steer, input.gas, input.brake, 0] }); }
+    catch {}
+    return true;
+  }
+  function receivePreview(message) {
+    if (delegated || message.matchId !== matchId) return;
+    const parsed = parsePreview(message.signal);
+    if (!parsed || (message.seat !== 0 && message.seat !== 1) || message.seat === seat) return;
+    notePreview(message.seat, parsed.seq, message.tick, parsed);
   }
   function receiveCommand(msg) {
     if (!connected || msg.generation < generation) return;
@@ -183,9 +220,17 @@ export function connectDuel({ wsUrl, matchId, release, ticket, onSeat, onHost, o
       beforeBarrier.push(msg);
       return;
     }
+    // Owner-to-guest fast is a speculative driving hint only. It never enters
+    // the input timeline or publishes a step. Stale hints are dropped.
+    if (msg.type === "fast" && owner !== seat) {
+      if (msg.seat === owner && msg.generation === generation && msg.target === tick + 1)
+        notePreview(owner, msg.seq, msg.target, msg.payload);
+      return;
+    }
     // A late pre-transfer input belongs to the old writer's suffix only.
     if (owner !== seat || msg.generation !== generation || !timeline.push(msg, tick))
       return route.close();
+    if (msg.payload && msg.target === tick + 1) notePreview(msg.seat, msg.seq, msg.target, msg.payload);
     if (msg.type === "input") onPeerInput?.({seat:msg.seat,seq:msg.seq});
   }
 
@@ -349,6 +394,8 @@ export function connectDuel({ wsUrl, matchId, release, ticket, onSeat, onHost, o
     pending.clear();
     beforeBarrier.length = 0;
     nextSeq = 1;
+    previewSeq[0] = previewSeq[1] = 0;
+    previewDrive[0] = previewDrive[1] = null;
     cursor.fill(0);
     resampling = owner === seat;
     localSet = true; // also send the initial neutral position if untouched
@@ -424,6 +471,11 @@ export function connectDuel({ wsUrl, matchId, release, ticket, onSeat, onHost, o
       packet.target = tick + 1;
       if (owner === seat) {
         if (!timeline.push({...packet,seat}, tick)) return route.close();
+        if (!sentLocal || !sameDriving(local, sentLocal))
+          route.send({
+            type: "fast", seq: packet.seq, generation, target: packet.target,
+            payload: { steer: local.steer, gas: local.gas, brake: local.brake, hand: 0 },
+          });
       } else {
         if (pending.size >= 32) return route.close();
         pending.set(packet.seq,packet);
@@ -502,6 +554,10 @@ export function connectDuel({ wsUrl, matchId, release, ticket, onSeat, onHost, o
     if (delegated && (passing !== tick || !generation || taking !== (owner === seat))) return abort();
     generation = gen;
     if (delegated) resetPrediction();
+    else {
+      previewSeq[0] = previewSeq[1] = 0;
+      previewDrive[0] = previewDrive[1] = null;
+    }
     passing = undefined;
     taking = false;
     confirmed = undefined;
@@ -529,6 +585,7 @@ export function connectDuel({ wsUrl, matchId, release, ticket, onSeat, onHost, o
     if (delegated) return abort();
     cursor[s] = seq;
     held[s] = copyInput(payload);
+    if (s !== seat) notePreview(s, seq, tick + 1, payload);
     if (resampling && relayTick === tick && cursor.every(Boolean)) replay();
   }
   function applyState(message) {
@@ -600,6 +657,8 @@ export function connectDuel({ wsUrl, matchId, release, ticket, onSeat, onHost, o
       }
       if (typeof message.signal === "string" && message.signal.startsWith("rtc:"))
         return route?.receive(message.signal);
+      if (typeof message.signal === "string" && message.signal.startsWith("preview:"))
+        return receivePreview(message);
       if (message.signal === "departed") {
         if (!generation || message.tick !== tick || departed !== undefined ||
             message.seat !== 1 - seat) return abort();
